@@ -11,6 +11,23 @@ use http::{StatusCode, header};
 #[derive(Clone)]
 struct PendingRender(Arc<Mutex<Option<crate::Response>>>);
 
+impl Drop for PendingRender {
+    /// A render still in the slot at drop time was never consumed by an
+    /// [`InertiaLayer`](super::InertiaLayer), so the route doesn't have one
+    /// and the client was served the empty default response. Log it: unlike
+    /// the extractor, which rejects loudly, this path otherwise fails
+    /// silently.
+    fn drop(&mut self) {
+        let pending = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+
+        if pending.is_some() {
+            tracing::error!(
+                "an Inertia render was returned from a route without an `InertiaLayer`; the page was discarded"
+            );
+        }
+    }
+}
+
 /// Returning a render from a handler hands it to the [`InertiaLayer`](super::InertiaLayer),
 /// which resolves its props once the handler is done. Status codes, headers
 /// and extensions set around the render are kept:

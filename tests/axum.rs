@@ -337,6 +337,27 @@ async fn the_extractor_requires_the_layer() {
     assert_eq!(send(&app, get_("/")).await.status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+/// A render built by hand, so no extractor rejects the handler first.
+fn hand_built_render() -> inertia::Response {
+    let request = inertia::Request::new(http::Method::GET, &"/".parse().unwrap(), HeaderMap::new());
+
+    Inertia::new(config(), request).render("Home", ())
+}
+
+#[tokio::test]
+async fn a_render_without_the_layer_is_an_empty_ok() {
+    // No layer consumes the render, so the client gets the empty default
+    // response, exactly as before. The missing layer is logged as an error
+    // (see `PendingRender`'s `Drop`); the suite has no log-capture setup,
+    // so the log line itself isn't asserted here.
+    let app = Router::new().route("/", get(|| async { hand_built_render() }));
+
+    let response = send(&app, get_("/")).await;
+
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body, "");
+}
+
 fn failing_page(inertia: Inertia) -> inertia::Response {
     inertia.render(
         "Home",
