@@ -61,7 +61,7 @@ pub struct HttpGateway {
     watch: bool,
     except: Vec<String>,
     enabled: bool,
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
 }
 
 #[cfg(feature = "ssr")]
@@ -138,8 +138,20 @@ impl HttpGateway {
     }
 
     /// Whether the production SSR server is up.
+    ///
+    /// This probes the production SSR server only, not the Vite dev server
+    /// endpoint used while a hot file is present, and returns `false` when
+    /// SSR is disabled or the HTTP client could not be built.
     pub async fn is_healthy(&self) -> bool {
-        self.client
+        if !self.enabled {
+            return false;
+        }
+
+        let Some(client) = self.client.as_ref() else {
+            return false;
+        };
+
+        client
             .get(format!("{}/health", self.url))
             .send()
             .await
@@ -194,7 +206,11 @@ impl Gateway for HttpGateway {
 
         let url = self.endpoint(request)?;
 
-        let response = match self.client.post(&url).json(page).send().await {
+        // A client that failed to build was already logged at construction;
+        // degrade to client-side rendering like any other SSR failure.
+        let client = self.client.as_ref()?;
+
+        let response = match client.post(&url).json(page).send().await {
             Ok(response) => response,
             Err(error) => {
                 // Warn once to avoid flooding logs while the SSR server is unavailable...
@@ -230,17 +246,75 @@ static WARNED_UNREACHABLE: AtomicBool = AtomicBool::new(false);
 
 /// The client shared by gateways with the default timeout. Clients pool
 /// connections, so building one per gateway would waste them.
+///
+/// Only a successful build is cached: if building fails, `None` is returned
+/// without poisoning the cache, so a later gateway can retry once the
+/// underlying initialisation problem is gone.
 #[cfg(feature = "ssr")]
-fn default_client() -> reqwest::Client {
+fn default_client() -> Option<reqwest::Client> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-    CLIENT.get_or_init(|| client(Duration::from_secs(5))).clone()
+    if let Some(client) = CLIENT.get() {
+        return Some(client.clone());
+    }
+
+    let built = client(Duration::from_secs(5))?;
+
+    match CLIENT.set(built.clone()) {
+        Ok(()) => Some(built),
+        Err(_) => CLIENT.get().cloned(),
+    }
 }
 
 #[cfg(feature = "ssr")]
-fn client(timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .expect("the SSR HTTP client should build")
+fn client(timeout: Duration) -> Option<reqwest::Client> {
+    match reqwest::Client::builder().timeout(timeout).build() {
+        Ok(client) => Some(client),
+        Err(error) => {
+            tracing::error!(%error, "failed to build the Inertia SSR HTTP client; rendering on the client");
+            None
+        }
+    }
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use http::{HeaderMap, Method};
+
+    use super::*;
+
+    fn gateway(client: Option<reqwest::Client>) -> HttpGateway {
+        HttpGateway {
+            url: "http://127.0.0.1:13714".to_owned(),
+            hot_file: None,
+            bundle: None,
+            watch: true,
+            except: Vec::new(),
+            enabled: true,
+            client,
+        }
+    }
+
+    fn request() -> Request {
+        Request::new(Method::GET, &"/".parse().unwrap(), HeaderMap::new())
+    }
+
+    #[tokio::test]
+    async fn a_gateway_without_a_client_degrades_to_client_rendering() {
+        let gateway = gateway(None);
+
+        assert!(
+            Gateway::dispatch(&gateway, &Page::default(), &request())
+                .await
+                .is_none()
+        );
+        assert!(!gateway.is_healthy().await);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_gateway_is_not_healthy() {
+        let gateway = gateway(client(Duration::from_secs(5))).enabled(false);
+
+        assert!(!gateway.is_healthy().await);
+    }
 }
