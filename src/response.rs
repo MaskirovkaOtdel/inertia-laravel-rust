@@ -136,6 +136,11 @@ impl Response {
     }
 
     /// Send integers outside JavaScript's safe range as `BigInt`s.
+    ///
+    /// While this is on, a single-key `{"$bigint": "<integer>"}` object in
+    /// prop or flash data is reserved and will be revived as a number.
+    /// Applications that must send that shape literally should nest it or
+    /// rename the key.
     pub fn preserve_big_integers(mut self, preserve: bool) -> Self {
         self.preserve_big_integers = Some(preserve);
         self

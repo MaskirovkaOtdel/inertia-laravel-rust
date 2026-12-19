@@ -33,6 +33,11 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// Wrap integers outside JavaScript's safe integer range in a marker object
 /// so the client can revive them as native `BigInt` values.
+///
+/// The single-key `{"$bigint": "<integer>"}` shape is reserved while this
+/// is in use: such an object in prop or flash data will be revived as a
+/// number, not read as literal data. Applications that must send that
+/// shape literally should nest it or rename the key.
 pub fn encode_big_integers(value: Value) -> Value {
     match value {
         Value::Number(number) => {
@@ -63,24 +68,48 @@ pub fn encode_big_integers(value: Value) -> Value {
 }
 
 /// Turn [`encode_big_integers`]'s markers back into integers.
+///
+/// Only the canonical form the encoder emits counts as a marker: the
+/// parsed integer must re-render as exactly the stored digits. Strings
+/// like `"007"`, `"+5"` or `"-0"` are never produced by the encoder, so
+/// a single-key object holding one is literal data, not a marker.
 pub(crate) fn decode_big_integers(value: Value) -> Value {
     match value {
-        Value::Object(object) => match object.get(BIG_INTEGER_KEY).and_then(Value::as_str) {
-            Some(digits) if object.len() == 1 => digits
-                .parse::<u64>()
-                .map(Value::from)
-                .or_else(|_| digits.parse::<i64>().map(Value::from))
-                .unwrap_or(Value::Object(object)),
-            _ => Value::Object(
+        Value::Object(object) => {
+            if object.len() == 1
+                && let Some(digits) = object.get(BIG_INTEGER_KEY).and_then(Value::as_str)
+                && let Some(decoded) = decode_canonical(digits)
+            {
+                return decoded;
+            }
+
+            Value::Object(
                 object
                     .into_iter()
                     .map(|(key, value)| (key, decode_big_integers(value)))
                     .collect(),
-            ),
-        },
+            )
+        }
         Value::Array(items) => Value::Array(items.into_iter().map(decode_big_integers).collect()),
         value => value,
     }
+}
+
+/// Parse `digits` as an integer only when it is in canonical form.
+fn decode_canonical(digits: &str) -> Option<Value> {
+    if let Ok(unsigned) = digits.parse::<u64>() {
+        if unsigned.to_string() == digits {
+            return Some(Value::from(unsigned));
+        }
+    }
+
+    if let Ok(signed) = digits.parse::<i64>() {
+        if signed.to_string() == digits {
+            return Some(Value::from(signed));
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -110,6 +139,42 @@ mod tests {
         assert_eq!(
             decode_big_integers(value),
             json!({ "id": u64::MAX, "small": 1, "negative": i64::MIN })
+        );
+    }
+
+    #[test]
+    fn decodes_canonical_big_integer_markers() {
+        assert_eq!(
+            decode_big_integers(json!({ "$bigint": "18446744073709551615" })),
+            json!(u64::MAX)
+        );
+        assert_eq!(
+            decode_big_integers(json!({ "$bigint": "-9223372036854775808" })),
+            json!(i64::MIN)
+        );
+        assert_eq!(decode_big_integers(json!({ "$bigint": "123" })), json!(123));
+        assert_eq!(decode_big_integers(json!({ "$bigint": "0" })), json!(0));
+        assert_eq!(
+            decode_big_integers(json!({ "ids": [{ "$bigint": "9007199254740993" }] })),
+            json!({ "ids": [9_007_199_254_740_993_u64] })
+        );
+    }
+
+    #[test]
+    fn leaves_non_canonical_big_integer_markers_as_objects() {
+        for digits in ["007", "+5", "-0", "+9223372036854775807", "00", "-007"] {
+            let value = json!({ "$bigint": digits });
+
+            assert_eq!(decode_big_integers(value.clone()), value, "digits: {digits}");
+        }
+
+        assert_eq!(
+            decode_big_integers(json!({ "code": { "$bigint": "007" } })),
+            json!({ "code": { "$bigint": "007" } })
+        );
+        assert_eq!(
+            decode_big_integers(json!([{ "$bigint": "+5" }])),
+            json!([{ "$bigint": "+5" }])
         );
     }
 }
