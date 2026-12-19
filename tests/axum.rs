@@ -423,3 +423,49 @@ async fn deferred_props_load_after_the_first_render() {
         .missing("post")
         .missing("reviews");
 }
+
+#[cfg(feature = "tower-sessions")]
+#[tokio::test]
+async fn preserve_fragment_is_delivered_across_a_redirect() {
+    let app = Router::new()
+        .route(
+            "/form",
+            get(|inertia: Inertia| async move { inertia.render("Form", ()) }).post(|inertia: Inertia| async move {
+                inertia.preserve_fragment();
+                inertia.back()
+            }),
+        )
+        .layer(InertiaLayer::new(config()))
+        .layer(SessionManagerLayer::new(MemoryStore::default()).with_secure(false));
+
+    let response = send(
+        &app,
+        visit("POST", "/form")
+            .header("referer", "/form")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::FOUND);
+    let cookie = response.session_cookie();
+
+    let response = send(
+        &app,
+        visit("GET", "/form")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(response.page().page().preserve_fragment);
+
+    let response = send(
+        &app,
+        visit("GET", "/form")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(!response.page().page().preserve_fragment);
+}

@@ -1,6 +1,7 @@
 //! The framework-agnostic core, exercised without a web framework.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::{HeaderMap, HeaderName, Method, StatusCode};
@@ -1125,4 +1126,227 @@ async fn once_and_live_props_take_spans() {
     assert!((before + 86_400..=after + 86_400).contains(&expires_at("plans")));
     assert!((before + 28 * 86_400..=after + 31 * 86_400).contains(&expires_at("countries")));
     assert_eq!(page.metadata.live_props["metrics"].throttle, Some(5000));
+}
+
+#[tokio::test]
+async fn observed_pages_are_the_resolved_pages_that_render() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let pages = Arc::clone(&observed);
+    let config = config().observe_page(move |page| pages.lock().unwrap().push(page.clone()));
+    let inertia = Inertia::new(config, request(Method::GET, &[("x-inertia", "true")]));
+
+    inertia.render("Users", props! { "name" => "Taylor" }).into_http().await;
+    inertia.render("Home", ()).into_http().await;
+
+    let observed = observed.lock().unwrap();
+    assert_eq!(observed.len(), 2);
+    assert_eq!(observed[0].component, "Users");
+    assert_eq!(observed[0].props["name"], json!("Taylor"));
+    assert_eq!(observed[0].props["appName"], json!("Demo"));
+    assert_eq!(observed[0].url, "/users?page=1");
+    assert_eq!(observed[0].version, "1");
+    assert_eq!(observed[1].component, "Home");
+}
+
+#[tokio::test]
+async fn pages_are_observed_when_they_render_to_http_not_when_they_resolve() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let pages = Arc::clone(&observed);
+    let config = config().observe_page(move |page| pages.lock().unwrap().push(page.clone()));
+    let inertia = Inertia::new(config, request(Method::GET, &[("x-inertia", "true")]));
+
+    resolve(inertia.render("Users", ())).await;
+    assert!(observed.lock().unwrap().is_empty());
+
+    inertia.render("Users", ()).into_http().await;
+    assert_eq!(observed.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn failed_renders_are_not_observed() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let pages = Arc::clone(&observed);
+    let config = config().observe_page(move |page| pages.lock().unwrap().push(page.clone()));
+    let inertia = Inertia::new(config, request(Method::GET, &[("x-inertia", "true")]));
+
+    let response = inertia
+        .render(
+            "Users",
+            props! { "stats" => inertia::try_lazy(async || Err::<u32, _>("the stats are down")) },
+        )
+        .into_http()
+        .await;
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(observed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn versions_are_computed_when_a_page_renders() {
+    let build = Arc::new(AtomicUsize::new(1));
+    let current = Arc::clone(&build);
+    let config = Config::new().version_with(move || format!("build-{}", current.load(Ordering::SeqCst)));
+    let inertia = Inertia::new(config, request(Method::GET, &[]));
+
+    let page = resolve(inertia.render("Users", ())).await;
+    assert_eq!(page.version, "build-1");
+
+    build.store(2, Ordering::SeqCst);
+    let page = resolve(inertia.render("Users", ())).await;
+    assert_eq!(page.version, "build-2");
+}
+
+#[test]
+fn computed_versions_drive_the_outdated_client_check() {
+    let config = Config::new().version_with(|| "build-2".to_owned());
+
+    let outdated = request(
+        Method::GET,
+        &[
+            ("x-inertia", "true"),
+            ("x-inertia-version", "build-1"),
+            ("host", "app.test"),
+        ],
+    );
+    let response = inertia::protocol::before(&outdated, &config).unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(response.headers()["x-inertia-version"], "build-2");
+
+    let current = request(
+        Method::GET,
+        &[
+            ("x-inertia", "true"),
+            ("x-inertia-version", "build-2"),
+            ("host", "app.test"),
+        ],
+    );
+    assert!(inertia::protocol::before(&current, &config).is_none());
+}
+
+#[tokio::test]
+async fn page_urls_come_from_the_url_resolver_when_one_is_set() {
+    let config = Config::new().resolve_url_using(|request| format!("https://app.test{}", request.path()));
+    let inertia = Inertia::new(config, request(Method::GET, &[]));
+
+    let page = resolve(inertia.render("Users", ())).await;
+    assert_eq!(page.url, "https://app.test/users");
+
+    let page = resolve(Inertia::new(Config::new(), request(Method::GET, &[])).render("Users", ())).await;
+    assert_eq!(page.url, "/users?page=1");
+}
+
+/// An SSR gateway that counts its dispatches and renders a marker body.
+struct StubGateway {
+    calls: Arc<AtomicUsize>,
+}
+
+impl inertia::ssr::Gateway for StubGateway {
+    async fn dispatch(&self, page: &Page, _request: &Request) -> Option<inertia::ssr::Rendered> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Some(inertia::ssr::Rendered {
+            head: vec!["<title>Rendered on the server</title>".to_owned()],
+            body: format!("<div id=\"app\" data-server-rendered>{}</div>", page.component),
+        })
+    }
+}
+
+#[tokio::test]
+async fn first_visits_are_rendered_by_the_ssr_gateway() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let config = Arc::new(Config::new().ssr(StubGateway {
+        calls: Arc::clone(&calls),
+    }));
+
+    let visit = Inertia::new(Arc::clone(&config), request(Method::GET, &[("x-inertia", "true")]));
+    visit.render("Users", ()).into_http().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Inertia visits are JSON, never SSR");
+
+    let first = Inertia::new(config, request(Method::GET, &[]));
+    let response = first.render("Users", ()).into_http().await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let body = response.body();
+    assert!(body.contains("<title>Rendered on the server</title>"));
+    assert!(body.contains("data-server-rendered"));
+}
+
+#[tokio::test]
+async fn without_ssr_falls_back_to_the_client_side_shell() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let config = Config::new().ssr(StubGateway {
+        calls: Arc::clone(&calls),
+    });
+    let inertia = Inertia::new(config, request(Method::GET, &[]));
+
+    let response = inertia.render("Users", ()).without_ssr().into_http().await;
+    let body = response.body();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(body.contains(r#"<script data-page="app" type="application/json">"#));
+    assert!(body.contains(r#"<div id="app"></div>"#));
+    AssertablePage::from_body(body).component("Users");
+}
+
+#[tokio::test]
+async fn view_data_reaches_the_root_view_but_not_the_page() {
+    let config = config().root_view(|view: &inertia::View<'_>| {
+        format!(
+            "<html><body><p>{} {}</p>{}</body></html>",
+            view.data["tenant"].as_str().unwrap_or_default(),
+            view.data["year"].as_u64().unwrap_or_default(),
+            view.body,
+        )
+    });
+    let inertia = Inertia::new(config, request(Method::GET, &[]));
+
+    let response = inertia
+        .render("Users", props! { "name" => "Taylor" })
+        .with_view_data("tenant", "Acme")
+        .with_view_data("year", 2026)
+        .into_http()
+        .await;
+    let body = response.body();
+
+    assert!(body.contains("<p>Acme 2026</p>"));
+    AssertablePage::from_body(body)
+        .equals("name", "Taylor")
+        .missing("tenant")
+        .missing("year");
+}
+
+#[tokio::test]
+async fn preserve_fragment_is_delivered_to_the_next_page() {
+    let session = ArraySession::new();
+    let post = Inertia::with_session(
+        config(),
+        request(Method::POST, &[("x-inertia", "true")]),
+        session.clone(),
+    );
+    post.preserve_fragment();
+    post.commit(StatusCode::FOUND).await;
+
+    let get = || {
+        Inertia::with_session(
+            config(),
+            request(Method::GET, &[("x-inertia", "true")]),
+            session.clone(),
+        )
+    };
+
+    let page = resolve(get().render("Users", ())).await;
+    assert!(page.preserve_fragment);
+    assert_eq!(serde_json::to_value(&page).unwrap()["preserveFragment"], json!(true));
+
+    let page = resolve(get().render("Users", ())).await;
+    assert!(!page.preserve_fragment);
+    assert!(serde_json::to_value(&page).unwrap().get("preserveFragment").is_none());
+}
+
+#[tokio::test]
+async fn preserve_fragment_reaches_a_render_in_the_same_request() {
+    let inertia = visit(&[]);
+    inertia.preserve_fragment();
+
+    let page = resolve(inertia.render("Users", ())).await;
+    assert!(page.preserve_fragment);
 }
