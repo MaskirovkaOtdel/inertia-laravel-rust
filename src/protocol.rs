@@ -26,8 +26,16 @@ pub fn before(request: &Request, config: &Config) -> Option<HttpResponse> {
 
     let mut response = location(request, request.full_url());
 
-    if let Ok(version) = HeaderValue::try_from(version) {
-        response.headers_mut().insert(inertia::VERSION, version);
+    match HeaderValue::try_from(version.as_str()) {
+        Ok(version) => {
+            response.headers_mut().insert(inertia::VERSION, version);
+        }
+        Err(_) => {
+            tracing::error!(
+                version,
+                "the asset version isn't a valid header value, so the version-mismatch response omits the X-Inertia-Version header"
+            );
+        }
     }
 
     Some(response)
@@ -178,6 +186,24 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(response.headers()["x-inertia-location"], "http://app.test/users");
         assert_eq!(response.headers()["x-inertia-version"], "2");
+    }
+
+    #[test]
+    fn version_mismatch_omits_a_version_that_is_not_a_valid_header_value() {
+        // A version read from a manifest can carry a trailing newline, which
+        // header values reject. The 409 still goes out, without the header.
+        // (The omission is logged; the crate's tests have no log capture.)
+        let config = Config::new().version("2\n");
+        let request = request(
+            Method::GET,
+            &[("x-inertia", "true"), ("x-inertia-version", "1"), ("host", "app.test")],
+        );
+
+        let response = before(&request, &config).unwrap();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()["x-inertia-location"], "http://app.test/users");
+        assert!(!response.headers().contains_key("x-inertia-version"));
     }
 
     #[test]

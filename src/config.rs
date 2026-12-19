@@ -45,6 +45,17 @@ enum Version {
     Computed(Arc<dyn Fn() -> String + Send + Sync>),
 }
 
+impl fmt::Debug for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // A computed version is only resolved on demand: formatting it
+            // here would run the application's callback inside `Debug`.
+            Version::Fixed(version) => f.debug_tuple("Fixed").field(version).finish(),
+            Version::Computed(_) => f.write_str("Computed(..)"),
+        }
+    }
+}
+
 impl Config {
     /// A configuration with the defaults.
     pub fn new() -> Self {
@@ -164,7 +175,7 @@ impl Default for Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
-            .field("version", &self.current_version())
+            .field("version", &self.version)
             .field("root_id", &self.root_id)
             .field("ssr", &self.gateway.is_some())
             .field("encrypt_history", &self.encrypt_history)
@@ -172,5 +183,44 @@ impl fmt::Debug for Config {
             .field("preserve_big_integers", &self.preserve_big_integers)
             .field("all_errors", &self.all_errors)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn debug_prints_a_fixed_version() {
+        let debug = format!("{:?}", Config::new().version("1"));
+
+        assert!(debug.contains("version: Fixed(\"1\")"), "{debug}");
+    }
+
+    #[test]
+    fn debug_does_not_call_a_computed_version() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let config = Config::new().version_with(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            "1".to_owned()
+        });
+
+        let debug = format!("{config:?}");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(debug.contains("version: Computed(..)"), "{debug}");
+    }
+
+    #[test]
+    fn debug_does_not_panic_on_a_panicking_computed_version() {
+        let config = Config::new().version_with(|| panic!("version must not be resolved by Debug"));
+
+        let debug = format!("{config:?}");
+
+        assert!(debug.contains("version: Computed(..)"), "{debug}");
     }
 }
