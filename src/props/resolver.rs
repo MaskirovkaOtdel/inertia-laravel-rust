@@ -72,7 +72,6 @@ impl<'a> PropsResolver<'a> {
         let mut combined_props = shared;
         combined_props.0.extend(props.0);
 
-        let combined_props = unpack_dot_keys(combined_props).await?;
         let resolved = self.resolve_props(combined_props, String::new(), false).await?;
 
         Ok((resolved, self.metadata))
@@ -89,6 +88,10 @@ impl<'a> PropsResolver<'a> {
         parent_was_resolved: bool,
     ) -> BoxFuture<'_, Result<Map<String, Value>, PropError>> {
         Box::pin(async move {
+            // Each level of nested props unpacks its own dot-notation keys, so
+            // nesting works the same at any depth...
+            let props = unpack_dot_keys(props).await?;
+
             let mut plans = Vec::with_capacity(props.len());
             let mut callbacks = Vec::new();
 
@@ -409,7 +412,7 @@ fn is_within(path: &str, ancestor: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
-/// Unpack top-level dot-notation keys (`"auth.user"`) into nested props.
+/// Unpack a props level's dot-notation keys (`"auth.user"`) into nested props.
 async fn unpack_dot_keys(mut props: Props) -> Result<Props, PropError> {
     let dotted: Vec<String> = props
         .keys()

@@ -84,6 +84,61 @@ async fn resolves_shared_and_page_props() {
 }
 
 #[tokio::test]
+async fn dot_notation_unpacks_inside_nested_props() {
+    let page = resolve(visit(&[]).render(
+        "Users",
+        props! {
+            "nested" => props! {
+                "a.b" => 1,
+                "a.c" => 2,
+                "deep" => props! { "x.y" => 3 },
+            },
+            "literal" => json!({ "a.b": 1 }),
+        },
+    ))
+    .await;
+
+    assert_eq!(
+        page.props["nested"],
+        json!({ "a": { "b": 1, "c": 2 }, "deep": { "x": { "y": 3 } } })
+    );
+    // Literal JSON values are not props, so their keys are left alone...
+    assert_eq!(page.props["literal"], json!({ "a.b": 1 }));
+}
+
+#[tokio::test]
+async fn dot_notation_merges_into_existing_nested_props() {
+    let page = resolve(visit(&[]).render(
+        "Users",
+        props! {
+            "nested" => props! {
+                "a" => props! { "x" => 1 },
+                "a.b" => 2,
+                "c" => json!({ "x": 1 }),
+                "c.d" => 3,
+            },
+        },
+    ))
+    .await;
+
+    assert_eq!(
+        page.props["nested"],
+        json!({ "a": { "x": 1, "b": 2 }, "c": { "x": 1, "d": 3 } })
+    );
+}
+
+#[tokio::test]
+async fn partial_reloads_can_request_dotted_keys_inside_nested_props() {
+    let page = resolve(
+        reload(&[("x-inertia-partial-data", "nested.a.b")])
+            .render("Users", props! { "nested" => props! { "a.b" => 1, "a.c" => 2 } }),
+    )
+    .await;
+
+    assert_eq!(page.props["nested"], json!({ "a": { "b": 1 } }));
+}
+
+#[tokio::test]
 async fn renders_serializable_structs() {
     #[derive(Serialize)]
     struct UsersProps {
