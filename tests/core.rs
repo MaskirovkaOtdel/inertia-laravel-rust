@@ -196,6 +196,34 @@ async fn dot_keys_under_a_scalar_parent_prop_fail() {
     assert!(error.to_string().contains("doesn't resolve to an object"), "{error}");
 }
 
+#[tokio::test]
+async fn rescued_dot_key_parent_props_still_render_their_children() {
+    let page = resolve(visit(&[]).render(
+        "Users",
+        props! {
+            "settings" => inertia::try_lazy(|| async { Err::<u8, _>("boom") }).rescue(),
+            "settings.theme" => "dark",
+        },
+    ))
+    .await;
+
+    assert_eq!(page.props["settings"], json!({ "theme": "dark" }));
+    assert_eq!(page.metadata.rescued_props, ["settings"]);
+}
+
+#[tokio::test]
+async fn unrescued_dot_key_parent_props_still_fail_the_render() {
+    let response = visit(&[]).render(
+        "Users",
+        props! {
+            "settings" => inertia::try_lazy(|| async { Err::<u8, _>("boom") }),
+            "settings.theme" => "dark",
+        },
+    );
+
+    assert_eq!(response.into_page().await.unwrap_err().to_string(), "boom");
+}
+
 #[test]
 fn serializing_a_shared_prop_can_share_another_prop() {
     struct User(Inertia);
