@@ -307,6 +307,44 @@ async fn flash_data_and_errors_survive_a_redirect() {
 
 #[cfg(feature = "tower-sessions")]
 #[tokio::test]
+async fn flash_data_and_errors_expire_on_a_version_mismatch() {
+    let app = app(config());
+
+    let response = send(
+        &app,
+        visit("POST", "/form")
+            .header("referer", "/form")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::FOUND);
+    let cookie = response.session_cookie();
+
+    let request = http::Request::get("/form")
+        .header("host", "localhost")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "old")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = send(&app, request).await;
+    assert_eq!(response.status, StatusCode::CONFLICT);
+
+    let response = send(
+        &app,
+        visit("GET", "/form")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    response.page().equals("errors", serde_json::json!({}));
+    assert!(response.page().page().flash.is_empty());
+}
+
+#[cfg(feature = "tower-sessions")]
+#[tokio::test]
 async fn errors_are_scoped_to_the_requested_error_bag() {
     let app = app(config().all_errors(true));
 

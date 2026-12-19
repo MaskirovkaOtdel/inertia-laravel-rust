@@ -99,12 +99,15 @@ impl InertiaLayer {
             .get::<OriginalUri>()
             .map_or(&parts.uri, |original| &original.0);
         let request = Request::new(parts.method.clone(), uri, parts.headers.clone());
+        let inertia = Inertia::build(Arc::clone(&self.config), request, (self.session)(&parts));
 
-        if let Some(response) = protocol::before(&request, &self.config) {
+        if let Some(response) = protocol::before(inertia.request(), &self.config) {
+            // The response answers the request without a page, but what an earlier
+            // request left in the session still ages on it, as on any response...
+            inertia.commit(response.status()).await;
             return Ok(response.map(Body::from));
         }
 
-        let inertia = Inertia::build(Arc::clone(&self.config), request, (self.session)(&parts));
         parts.extensions.insert(inertia.clone());
 
         let response = next(http::Request::from_parts(parts, body)).await?;
