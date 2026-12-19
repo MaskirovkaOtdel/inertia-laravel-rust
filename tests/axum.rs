@@ -44,6 +44,18 @@ fn app(config: Config) -> Router {
             get(|inertia: Inertia| async move { inertia.render("Home", ()).with_header("x-page", "home") }),
         )
         .route(
+            "/headed-duplicate",
+            get(|inertia: Inertia| async move {
+                (
+                    [("cache-control", "no-store"), ("set-cookie", "wrapper=1")],
+                    inertia
+                        .render("Home", ())
+                        .with_header("cache-control", "private")
+                        .with_header("set-cookie", "page=1"),
+                )
+            }),
+        )
+        .route(
             "/posts",
             get(|inertia: Inertia| async move {
                 inertia.render(
@@ -173,6 +185,71 @@ async fn pages_keep_their_headers_through_the_layer() {
     let visit = send(&app, visit("GET", "/headed").body(Body::empty()).unwrap()).await;
     assert_eq!(visit.header("x-page"), Some("home"));
     assert_eq!(visit.header("x-inertia"), Some("true"));
+}
+
+#[tokio::test]
+async fn headers_set_around_a_render_replace_the_renders_except_set_cookie() {
+    let response = send(&app(config()), get_("/headed-duplicate")).await;
+
+    // The wrapper's value wins, and it is sent once, not appended to the
+    // render's own value.
+    let cache_control: Vec<_> = response.headers.get_all("cache-control").iter().collect();
+    assert_eq!(cache_control.len(), 1);
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+
+    // Set-Cookie is multi-value: cookies from both places are kept.
+    let cookies: Vec<_> = response
+        .headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    assert!(cookies.contains(&"page=1"), "render cookie kept: {cookies:?}");
+    assert!(cookies.contains(&"wrapper=1"), "wrapper cookie kept: {cookies:?}");
+}
+
+#[cfg(feature = "tower-sessions")]
+#[tokio::test]
+async fn a_session_layer_inside_inertia_resolves_no_session() {
+    // Reversed ordering: InertiaLayer wraps the session layer, so the
+    // session is not in the request extensions when Inertia resolves it
+    // at layer entry. This pins that documented trap: flash data and
+    // errors queued on the POST are absent on the following GET.
+    let app = Router::new()
+        .route(
+            "/form",
+            get(|inertia: Inertia| async move { inertia.render("Form", ()) }).post(|inertia: Inertia| async move {
+                inertia.flash("message", "Saved!");
+                inertia.back_with_errors(
+                    ValidationErrors::new()
+                        .with("name", "Required.")
+                        .with("name", "Too short."),
+                )
+            }),
+        )
+        .layer(SessionManagerLayer::new(MemoryStore::default()).with_secure(false))
+        .layer(InertiaLayer::new(config()));
+
+    let response = send(
+        &app,
+        visit("POST", "/form")
+            .header("referer", "/form")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::FOUND);
+
+    let mut request = visit("GET", "/form");
+    if let Some(cookie) = response
+        .header("set-cookie")
+        .and_then(|cookie| cookie.split(';').next())
+    {
+        request = request.header(header::COOKIE, cookie.to_owned());
+    }
+    let response = send(&app, request.body(Body::empty()).unwrap()).await;
+    response.page().equals("errors", serde_json::json!({}));
+    assert!(response.page().page().flash.is_empty());
 }
 
 #[tokio::test]

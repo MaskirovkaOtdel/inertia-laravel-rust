@@ -36,6 +36,14 @@ pub struct InertiaLayer {
 
 impl InertiaLayer {
     /// A layer with the given configuration.
+    ///
+    /// The session is resolved from the request's extensions before the
+    /// handler runs, so it must be inserted by a layer that wraps this
+    /// layer: add the session layer after this one, as in
+    /// `.layer(InertiaLayer::new(..)).layer(SessionManagerLayer::new(..))`
+    /// (see `examples/quick_start.rs`). In the reversed order no session
+    /// is resolved, and flash data, validation errors and history flags
+    /// do not carry over between requests.
     pub fn new(config: Config) -> Self {
         Self {
             config: Arc::new(config),
@@ -45,6 +53,12 @@ impl InertiaLayer {
 
     /// Read the session from each request with the given function, instead
     /// of using `tower_sessions::Session`.
+    ///
+    /// The resolver runs on the request's extensions before the handler,
+    /// so anything it reads must be inserted by a layer that wraps this
+    /// layer (see [`new`](Self::new)). A resolver that returns `None`
+    /// leaves the request sessionless: flash data, validation errors and
+    /// history flags do not carry over between requests.
     pub fn session<S, F>(mut self, resolve: F) -> Self
     where
         S: Session,
@@ -104,7 +118,15 @@ impl InertiaLayer {
             return Ok(response.map(Body::from));
         }
 
-        let inertia = Inertia::build(Arc::clone(&self.config), request, (self.session)(&parts));
+        let session = (self.session)(&parts);
+        if session.is_none() {
+            tracing::debug!(
+                "no Inertia session resolved for this request; flash data, validation errors \
+                 and history flags will not carry over - if this is unexpected, check that \
+                 the session layer wraps InertiaLayer"
+            );
+        }
+        let inertia = Inertia::build(Arc::clone(&self.config), request, session);
         parts.extensions.insert(inertia.clone());
 
         let response = next(http::Request::from_parts(parts, body)).await?;

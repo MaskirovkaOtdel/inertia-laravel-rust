@@ -53,8 +53,17 @@ pub(super) async fn render(mut response: Response) -> Result<Response, crate::Pr
     }
 
     for (name, value) in &parts.headers {
-        if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
+        if name == header::CONTENT_TYPE || name == header::CONTENT_LENGTH {
+            continue;
+        }
+        // Headers set around a render replace the render's own headers of
+        // the same name, matching `Response::with_header`'s documented
+        // semantics. `Set-Cookie` is the exception: it is multi-value by
+        // design, so cookies from both places are kept.
+        if name == header::SET_COOKIE {
             rendered.headers_mut().append(name, value.clone());
+        } else {
+            rendered.headers_mut().insert(name, value.clone());
         }
     }
     rendered.extensions_mut().extend(parts.extensions);

@@ -17,7 +17,7 @@
 //!     .route("/", get(home))
 //!     .layer(InertiaLayer::new(Config::new().version("1")))
 //!     // The session layer wraps Inertia so the session is available during rendering...
-//!     .layer(SessionManagerLayer::new(MemoryStore::default()));
+//!     .layer(SessionManagerLayer::new(MemoryStore::default()).with_secure(false));
 //! ```
 //!
 //! The layer resolves the props of a returned render, applies the protocol's
