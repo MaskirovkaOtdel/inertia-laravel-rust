@@ -27,11 +27,22 @@ impl Request {
         let url = uri
             .path_and_query()
             .map_or_else(|| uri.path().to_owned(), |path| path.as_str().to_owned());
+        let url = if url.is_empty() {
+            "/".to_owned()
+        } else if let Some(query) = url.strip_prefix('?') {
+            format!("/?{query}")
+        } else {
+            url
+        };
 
         let scheme = header_str(&headers, &HeaderName::from_static("x-forwarded-proto"))
+            .map(str::trim)
+            .filter(|scheme| !scheme.is_empty())
             .or_else(|| uri.scheme_str())
             .unwrap_or("http");
         let host = header_str(&headers, &header::HOST)
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
             .map(str::to_owned)
             .or_else(|| uri.authority().map(ToString::to_string))
             .unwrap_or_else(|| "localhost".to_owned());
@@ -203,6 +214,47 @@ mod tests {
         assert!(!request.is_inertia());
         assert_eq!(request.partial_component(), None);
         assert_eq!(request.full_url(), "http://localhost/users?page=2");
+    }
+
+    fn request_with_uri(uri: &str, headers: &[(&'static str, &'static str)]) -> Request {
+        let headers = headers
+            .iter()
+            .map(|(name, value)| (HeaderName::from_static(name), value.parse().unwrap()))
+            .collect();
+
+        Request::new(Method::GET, &uri.parse().unwrap(), headers)
+    }
+
+    #[test]
+    fn empty_forwarded_proto_falls_back_to_the_uri_scheme() {
+        let request = request_with_uri(
+            "https://app.test/users",
+            &[("x-forwarded-proto", ""), ("host", "app.test")],
+        );
+
+        assert_eq!(request.full_url(), "https://app.test/users");
+    }
+
+    #[test]
+    fn empty_host_falls_back_to_the_uri_authority() {
+        let request = request_with_uri("http://app.test/users", &[("host", "")]);
+
+        assert_eq!(request.full_url(), "http://app.test/users");
+    }
+
+    #[test]
+    fn whitespace_padded_forwarded_proto_is_trimmed() {
+        let request = request(&[("host", "example.com"), ("x-forwarded-proto", " https ")]);
+
+        assert_eq!(request.full_url(), "https://example.com/users?page=2");
+    }
+
+    #[test]
+    fn a_uri_with_no_path_has_a_root_url() {
+        let request = request_with_uri("http://app.test", &[]);
+
+        assert_eq!(request.url(), "/");
+        assert_eq!(request.full_url(), "http://app.test/");
     }
 
     #[test]
