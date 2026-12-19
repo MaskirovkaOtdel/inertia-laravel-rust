@@ -698,6 +698,21 @@ async fn first_visits_render_the_root_view() {
     AssertablePage::from_body(body).equals("html", "</script><b>&");
 }
 
+#[tokio::test]
+async fn first_visits_escape_a_hostile_root_id() {
+    let config = config().root_id(r#"app"><svg onload=alert(1) x="&'"#);
+    let inertia = Inertia::new(config, request(Method::GET, &[]));
+
+    let response = inertia.render("Users", props! {}).into_http().await;
+    let body = response.body();
+
+    let escaped = "app&quot;&gt;&lt;svg onload=alert(1) x=&quot;&amp;&#39;";
+    assert!(body.contains(&format!(r#"data-page="{escaped}""#)), "{body}");
+    assert!(body.contains(&format!(r#"<div id="{escaped}"></div>"#)), "{body}");
+    assert!(!body.contains("<svg"), "{body}");
+    assert!(!body.contains(r#"id="app">"#), "{body}");
+}
+
 #[cfg(feature = "validator")]
 #[test]
 fn converts_validator_errors() {

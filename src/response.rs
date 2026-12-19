@@ -307,7 +307,7 @@ async fn document(inertia: &Inertia, page: &Page, data: &Map<String, Value>, ssr
         head: Vec::new(),
         body: format!(
             r#"<script data-page="{id}" type="application/json">{json}</script><div id="{id}"></div>"#,
-            id = config.root_id,
+            id = escape_html_attribute(&config.root_id),
             json = html_safe_json(page),
         ),
     });
@@ -328,6 +328,26 @@ async fn document(inertia: &Inertia, page: &Page, data: &Map<String, Value>, ssr
     );
     headers.insert(header::VARY, HeaderValue::from_static("X-Inertia"));
     response
+}
+
+/// Escape a value for interpolation into a double-quoted HTML attribute.
+///
+/// `html_safe_json` protects only the JSON embedded in the fallback
+/// document; the root id is interpolated as an attribute value, so it
+/// needs its own escaping or a `"` in it would break out of the attribute.
+fn escape_html_attribute(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn text(status: StatusCode, body: &str) -> HttpResponse {
