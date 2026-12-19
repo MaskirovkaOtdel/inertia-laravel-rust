@@ -129,7 +129,9 @@ impl InertiaLayer {
 }
 
 fn server_error() -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+    let mut response = (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response();
+    protocol::vary(response.headers_mut());
+    response
 }
 
 fn default_session(parts: &Parts) -> Option<SharedSession> {

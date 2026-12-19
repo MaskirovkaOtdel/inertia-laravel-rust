@@ -423,3 +423,30 @@ async fn deferred_props_load_after_the_first_render() {
         .missing("post")
         .missing("reviews");
 }
+
+#[tokio::test]
+async fn a_failing_prop_server_error_carries_vary() {
+    let app = Router::new()
+        .route("/", get(|inertia: Inertia| async move { failing_page(inertia) }))
+        .layer(InertiaLayer::new(config()));
+
+    let response = send(&app, get_("/")).await;
+
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.header("vary"), Some("X-Inertia"));
+}
+
+#[tokio::test]
+async fn a_location_with_an_invalid_url_is_a_server_error_with_vary() {
+    let app = Router::new()
+        .route(
+            "/",
+            get(|inertia: Inertia| async move { inertia.location("/bad\nurl") }),
+        )
+        .layer(InertiaLayer::new(config()));
+
+    let response = send(&app, get_("/")).await;
+
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.header("vary"), Some("X-Inertia"));
+}

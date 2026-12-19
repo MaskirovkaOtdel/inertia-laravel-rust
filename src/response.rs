@@ -84,7 +84,10 @@ impl Response {
     }
 
     /// Send a header with the page, whether it's sent as JSON or as a whole
-    /// document. It replaces any of the same name.
+    /// document. It replaces any of the same name, except the protocol-owned
+    /// headers: `Content-Type` and `X-Inertia` are reserved and a header of
+    /// either name is ignored, and `Vary` is merged with the page's own
+    /// `Vary: X-Inertia` instead of replacing it.
     ///
     /// # Panics
     ///
@@ -183,7 +186,19 @@ impl Response {
         };
 
         for (name, value) in &headers {
-            response.headers_mut().insert(name, value.clone());
+            // Protocol-owned headers are set by `json()`/`document()` on the
+            // finished page response and win over user-supplied ones, as in
+            // the PHP adapter, whose middleware sets them last.
+            if name == header::CONTENT_TYPE || name == inertia_header::INERTIA {
+                continue;
+            }
+
+            if name == header::VARY {
+                merge_vary(response.headers_mut(), value);
+                continue;
+            }
+
+            response.headers_mut().insert(name.clone(), value.clone());
         }
 
         Ok(response)
@@ -338,4 +353,37 @@ fn text(status: StatusCode, body: &str) -> HttpResponse {
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     response
+        .headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("X-Inertia"));
+    response
+}
+
+/// Merge a user-supplied `Vary` value into the response's `Vary` header,
+/// keeping the values already there (the page's `X-Inertia`) and appending
+/// only the names not already present.
+fn merge_vary(headers: &mut HeaderMap, value: &HeaderValue) {
+    let Ok(value) = value.to_str() else {
+        return;
+    };
+
+    let mut present: Vec<String> = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(',').map(|name| name.trim().to_owned()).collect::<Vec<_>>())
+        .collect();
+
+    let mut added = Vec::new();
+    for name in value.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+        if !present.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+            present.push(name.to_owned());
+            added.push(name.to_owned());
+        }
+    }
+
+    if !added.is_empty()
+        && let Ok(joined) = HeaderValue::from_str(&added.join(", "))
+    {
+        headers.append(header::VARY, joined);
+    }
 }

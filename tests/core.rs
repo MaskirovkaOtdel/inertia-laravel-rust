@@ -1126,3 +1126,59 @@ async fn once_and_live_props_take_spans() {
     assert!((before + 28 * 86_400..=after + 31 * 86_400).contains(&expires_at("countries")));
     assert_eq!(page.metadata.live_props["metrics"].throttle, Some(5000));
 }
+
+#[tokio::test]
+async fn a_user_vary_header_is_merged_with_the_page_vary() {
+    let response = visit(&[])
+        .render("Users", props! {})
+        .with_header("Vary", "Cookie")
+        .into_http()
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let vary: Vec<&str> = response
+        .headers()
+        .get_all("vary")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    let names: Vec<&str> = vary.iter().flat_map(|value| value.split(',').map(str::trim)).collect();
+    assert!(names.contains(&"X-Inertia"), "vary: {vary:?}");
+    assert!(names.contains(&"Cookie"), "vary: {vary:?}");
+}
+
+#[tokio::test]
+async fn protocol_owned_headers_win_over_user_headers() {
+    let response = visit(&[])
+        .render("Users", props! {})
+        .with_header("X-Inertia", "false")
+        .with_header("Content-Type", "text/html")
+        .into_http()
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-inertia"], "true");
+    assert_eq!(response.headers()["content-type"], "application/json");
+}
+
+#[tokio::test]
+async fn a_failed_prop_render_is_a_server_error_with_vary() {
+    let response = visit(&[])
+        .render(
+            "Users",
+            props! { "broken" => inertia::try_lazy(|| async { Err::<u8, _>("boom") }) },
+        )
+        .into_http()
+        .await;
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.headers()["vary"], "X-Inertia");
+}
+
+#[test]
+fn a_redirect_to_an_invalid_url_is_a_server_error_with_vary() {
+    let response = inertia::redirect("/bad\nurl");
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.headers()["vary"], "X-Inertia");
+}

@@ -107,7 +107,7 @@ pub(crate) fn is_redirect(status: StatusCode) -> bool {
 }
 
 /// Add `Vary: X-Inertia`, unless the response already varies on it.
-fn vary(headers: &mut HeaderMap) {
+pub(crate) fn vary(headers: &mut HeaderMap) {
     let varies = headers
         .get_all(header::VARY)
         .iter()
@@ -136,6 +136,7 @@ fn invalid_url(url: &str) -> HttpResponse {
 
     let mut response = HttpResponse::new("Internal Server Error".to_owned());
     *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    vary(response.headers_mut());
     response
 }
 
