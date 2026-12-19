@@ -195,10 +195,15 @@ impl Gateway for HttpGateway {
         let url = self.endpoint(request)?;
 
         let response = match self.client.post(&url).json(page).send().await {
-            Ok(response) => response,
+            Ok(response) => {
+                // Any HTTP response proves the server is reachable again, so
+                // re-arm the warning for the next outage.
+                WARNED_UNREACHABLE.rearm();
+                response
+            }
             Err(error) => {
                 // Warn once to avoid flooding logs while the SSR server is unavailable...
-                if !WARNED_UNREACHABLE.swap(true, Ordering::Relaxed) {
+                if WARNED_UNREACHABLE.should_warn() {
                     tracing::warn!(%url, %error, "the Inertia SSR server is unreachable; rendering on the client");
                 } else {
                     tracing::debug!(%url, %error, "the Inertia SSR server is unreachable");
@@ -210,23 +215,126 @@ impl Gateway for HttpGateway {
         if !response.status().is_success() {
             let status = response.status();
             let error = response.text().await.unwrap_or_default();
-            tracing::error!(%url, %status, %error, "Inertia SSR failed; rendering on the client");
+            // Log the first failure of an outage at error level and repeats
+            // at debug, like the unreachable arm above (NC3).
+            if WARNED_BAD_STATUS.should_warn() {
+                tracing::error!(%url, %status, %error, "Inertia SSR failed; rendering on the client");
+            } else {
+                tracing::debug!(%url, %status, %error, "Inertia SSR failed");
+            }
             return None;
         }
 
+        // A success status means any earlier bad-status outage is over.
+        WARNED_BAD_STATUS.rearm();
+
         // The Vite plugin responds with `null` while it warms up...
         match response.json::<Option<Response>>().await {
-            Ok(rendered) => rendered.map(|Response { head, body }| Rendered { head, body }),
+            Ok(rendered) => {
+                // A valid body means any earlier invalid-body outage is over.
+                WARNED_INVALID_BODY.rearm();
+                rendered.map(|Response { head, body }| Rendered { head, body })
+            }
             Err(error) => {
-                tracing::error!(%url, %error, "invalid Inertia SSR response; rendering on the client");
+                if WARNED_INVALID_BODY.should_warn() {
+                    tracing::error!(%url, %error, "invalid Inertia SSR response; rendering on the client");
+                } else {
+                    tracing::debug!(%url, %error, "invalid Inertia SSR response");
+                }
                 None
             }
         }
     }
 }
 
+/// Warn-once state for an SSR failure mode: the first failure of an outage
+/// is logged at a visible level, repeats are logged at debug, and a recovery
+/// re-arms it so the next outage is visible again.
 #[cfg(feature = "ssr")]
-static WARNED_UNREACHABLE: AtomicBool = AtomicBool::new(false);
+struct WarnOnce {
+    warned: AtomicBool,
+}
+
+#[cfg(feature = "ssr")]
+impl WarnOnce {
+    const fn new() -> Self {
+        Self {
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether this failure should be logged at its visible level: `true`
+    /// only for the first failure since the last re-arm.
+    fn should_warn(&self) -> bool {
+        !self.warned.swap(true, Ordering::Relaxed)
+    }
+
+    /// Re-arm after a recovery, so the next failure warns again.
+    fn rearm(&self) {
+        self.warned.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "ssr")]
+static WARNED_UNREACHABLE: WarnOnce = WarnOnce::new();
+
+#[cfg(feature = "ssr")]
+static WARNED_BAD_STATUS: WarnOnce = WarnOnce::new();
+
+#[cfg(feature = "ssr")]
+static WARNED_INVALID_BODY: WarnOnce = WarnOnce::new();
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::WarnOnce;
+
+    #[test]
+    fn warns_only_once_until_rearmed() {
+        let warn_once = WarnOnce::new();
+
+        assert!(warn_once.should_warn());
+        assert!(!warn_once.should_warn());
+        assert!(!warn_once.should_warn());
+    }
+
+    #[test]
+    fn rearm_after_recovery_warns_again() {
+        let warn_once = WarnOnce::new();
+
+        assert!(warn_once.should_warn());
+        assert!(!warn_once.should_warn());
+
+        // The SSR server responds again (recovery)...
+        warn_once.rearm();
+
+        // ...so the next outage warns again instead of staying silent.
+        assert!(warn_once.should_warn());
+        assert!(!warn_once.should_warn());
+    }
+
+    #[test]
+    fn rearm_without_a_prior_warning_still_warns() {
+        let warn_once = WarnOnce::new();
+
+        warn_once.rearm();
+
+        assert!(warn_once.should_warn());
+    }
+
+    #[test]
+    fn instances_are_independent() {
+        let first = WarnOnce::new();
+        let second = WarnOnce::new();
+
+        assert!(first.should_warn());
+        assert!(!first.should_warn());
+        assert!(second.should_warn());
+
+        first.rearm();
+        assert!(first.should_warn());
+        assert!(!second.should_warn());
+    }
+}
 
 /// The client shared by gateways with the default timeout. Clients pool
 /// connections, so building one per gateway would waste them.
