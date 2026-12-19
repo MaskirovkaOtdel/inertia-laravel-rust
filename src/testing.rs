@@ -761,6 +761,12 @@ fn decode_map(map: Map<String, Value>) -> Map<String, Value> {
 /// The contents of the page data `<script>` of an HTML document.
 #[track_caller]
 fn page_script(html: &str) -> &str {
+    // The document builder marks the page script with a `data-page` attribute, so find
+    // that script first: any other JSON script in the document isn't the page...
+    if let Some(json) = data_page_script(html) {
+        return json;
+    }
+
     let Some((json, _)) = html
         .split_once(r#"type="application/json">"#)
         .and_then(|(_, rest)| rest.split_once("</script>"))
@@ -769,6 +775,45 @@ fn page_script(html: &str) -> &str {
         panic!("the HTML document doesn't contain Inertia page data\n\n{html}")
     };
     json
+}
+
+/// The contents of the `<script>` carrying a `data-page` attribute, wherever its
+/// attributes sit in the tag, or `None` when the document has no such script.
+fn data_page_script(html: &str) -> Option<&str> {
+    let mut rest = html;
+
+    while let Some((_, after)) = rest.split_once("<script") {
+        // The tag name ends at whitespace, `/` or `>`, so `<scripts>` isn't a script tag...
+        match after.chars().next() {
+            Some(next) if next.is_whitespace() || next == '/' || next == '>' => {}
+            _ => {
+                rest = after;
+                continue;
+            }
+        }
+
+        let (tag, content) = after.split_once('>')?;
+
+        if has_data_page_attribute(tag) {
+            return content.split_once("</script>").map(|(json, _)| json);
+        }
+
+        rest = content;
+    }
+
+    None
+}
+
+/// Whether a `<script>` tag's attributes include `data-page`, as an attribute
+/// name rather than part of another attribute or a value.
+fn has_data_page_attribute(tag: &str) -> bool {
+    tag.match_indices("data-page").any(|(index, _)| {
+        let before = tag.as_bytes()[..index].last().copied();
+        let after = tag[index + "data-page".len()..].chars().next();
+
+        matches!(before, None | Some(b' ' | b'\t' | b'\n' | b'\r'))
+            && matches!(after, None | Some('=' | ' ' | '\t' | '\n' | '\r' | '/'))
+    })
 }
 
 #[cfg(test)]
@@ -786,6 +831,38 @@ mod tests {
             .equals("user.roles.0", "admin")
             .has_count("user.roles", 1)
             .missing("user.email");
+    }
+
+    #[test]
+    fn reads_the_page_script_when_another_json_script_comes_first() {
+        let html = concat!(
+            r#"<html><body><script type="application/json">{"config":{"theme":"dark"}}</script>"#,
+            r#"<script data-page="app" type="application/json">{"component":"Home","props":{"user":{"name":"Taylor","roles":["admin"]}},"url":"\/","version":"1"}</script>"#,
+            r#"<div id="app"></div></body></html>"#,
+        );
+
+        AssertablePage::from_body(html)
+            .component("Home")
+            .equals("user.name", "Taylor")
+            .missing("config");
+    }
+
+    #[test]
+    fn reads_the_page_script_when_data_page_follows_the_type_attribute() {
+        let html = r#"<html><body><script type="application/json" data-page="app">{"component":"Home","props":{"user":{"name":"Taylor","roles":["admin"]}},"url":"\/","version":"1"}</script><div id="app"></div></body></html>"#;
+
+        AssertablePage::from_body(html)
+            .component("Home")
+            .equals("user.name", "Taylor");
+    }
+
+    #[test]
+    fn reads_the_first_json_script_when_no_script_has_a_data_page_attribute() {
+        let html = r#"<html><body><script type="application/json">{"component":"Home","props":{"user":{"name":"Taylor","roles":["admin"]}},"url":"\/","version":"1"}</script><div id="app"></div></body></html>"#;
+
+        AssertablePage::from_body(html)
+            .component("Home")
+            .equals("user.name", "Taylor");
     }
 
     fn failure(assertion: impl FnOnce(&AssertablePage)) -> String {
