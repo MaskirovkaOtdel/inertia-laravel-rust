@@ -19,6 +19,9 @@ pub mod key {
     /// Flash data for the next page.
     pub const FLASH: &str = "inertia.flash_data";
 
+    /// Whether the stored flash data already used the redirect hop it's kept for.
+    pub const FLASH_CARRIED: &str = "inertia.flash_carried";
+
     /// Validation error bags for the next page.
     pub const ERRORS: &str = "inertia.errors";
 
@@ -93,6 +96,9 @@ impl Handoff {
             return Self::default();
         };
 
+        // Delivered flash data leaves no carried marker behind...
+        session.pull(key::FLASH_CARRIED).await;
+
         Self {
             flash: decode(session.pull(key::FLASH).await),
             errors: decode(session.pull(key::ERRORS).await),
@@ -103,13 +109,22 @@ impl Handoff {
 
     /// Drop what earlier requests left for a page this request didn't render, since, as with
     /// Laravel's session flash, it lasts one request. A redirect keeps the flash data for the page
-    /// it leads to. History flags wait for the next page.
+    /// it leads to, across that one redirect only: a further redirect lets it expire instead of
+    /// carrying it down a whole chain of redirects. History flags wait for the next page.
     pub(crate) async fn expire(session: &SharedSession, redirect: bool) {
-        let keys: &[&str] = if redirect {
-            &[key::ERRORS]
+        let mut keys: Vec<&str> = vec![key::ERRORS];
+
+        if redirect {
+            if session.get(key::FLASH_CARRIED).await.is_some() {
+                // The stored flash data already used the redirect hop it's kept for...
+                keys.extend([key::FLASH, key::FLASH_CARRIED]);
+            } else if session.get(key::FLASH).await.is_some() {
+                // Mark the hop as used, so the next redirect lets the flash data expire...
+                session.put(key::FLASH_CARRIED, Value::Bool(true)).await;
+            }
         } else {
-            &[key::FLASH, key::ERRORS]
-        };
+            keys.extend([key::FLASH, key::FLASH_CARRIED]);
+        }
 
         // Check first, since stores such as `tower-sessions` save a session after any removal...
         for key in keys {
@@ -137,6 +152,11 @@ impl Handoff {
             let mut flash: Map<String, Value> = decode(session.get(key::FLASH).await);
             flash.extend(self.flash);
             session.put(key::FLASH, Value::Object(flash)).await;
+
+            // Fresh flash data restarts with a full redirect hop of its own...
+            if session.get(key::FLASH_CARRIED).await.is_some() {
+                session.forget(key::FLASH_CARRIED).await;
+            }
         }
 
         if !self.errors.is_empty() {

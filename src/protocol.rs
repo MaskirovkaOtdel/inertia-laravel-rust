@@ -106,6 +106,13 @@ pub(crate) fn is_redirect(status: StatusCode) -> bool {
     matches!(status.as_u16(), 201 | 301 | 302 | 303 | 307 | 308)
 }
 
+/// A status that actually sends the client on to another URL. Unlike
+/// [`is_redirect`], this leaves out `201`, whose response is the page's own
+/// and leads nowhere, so flash data kept for it would never be delivered.
+pub(crate) fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
 /// Add `Vary: X-Inertia`, unless the response already varies on it.
 fn vary(headers: &mut HeaderMap) {
     let varies = headers

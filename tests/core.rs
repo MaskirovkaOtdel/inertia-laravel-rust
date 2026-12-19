@@ -604,6 +604,68 @@ async fn flash_data_and_errors_last_one_request_without_a_page() {
 }
 
 #[tokio::test]
+async fn flash_data_survives_one_redirect_but_not_a_chain_of_them() {
+    let session = ArraySession::new();
+    let inertia = |method| Inertia::with_session(config(), request(method, &[("x-inertia", "true")]), session.clone());
+
+    let post = inertia(Method::POST);
+    post.flash("message", "Saved!");
+    post.commit(StatusCode::FOUND).await;
+
+    // The redirect this flash was left for still delivers it...
+    let page = resolve(inertia(Method::GET).render("Users", ())).await;
+    assert_eq!(page.flash["message"], "Saved!");
+
+    let post = inertia(Method::POST);
+    post.flash("message", "Saved!");
+    post.commit(StatusCode::FOUND).await;
+
+    // ...but a second redirect in a row lets it expire instead of carrying it further.
+    inertia(Method::GET).commit(StatusCode::FOUND).await;
+    inertia(Method::GET).commit(StatusCode::FOUND).await;
+    let page = resolve(inertia(Method::GET).render("Users", ())).await;
+    assert!(page.flash.is_empty());
+}
+
+#[tokio::test]
+async fn flash_data_expires_when_the_next_request_created_a_resource() {
+    let session = ArraySession::new();
+    let inertia = |method| Inertia::with_session(config(), request(method, &[("x-inertia", "true")]), session.clone());
+
+    let post = inertia(Method::POST);
+    post.flash("message", "Saved!");
+    post.commit(StatusCode::OK).await;
+
+    // A 201 leads nowhere, so there's no page for the flash data to be kept for...
+    inertia(Method::POST).commit(StatusCode::CREATED).await;
+    let page = resolve(inertia(Method::GET).render("Users", ())).await;
+    assert!(page.flash.is_empty());
+}
+
+#[tokio::test]
+async fn fresh_flash_data_restarts_the_redirect_hop() {
+    let session = ArraySession::new();
+    let inertia = |method| Inertia::with_session(config(), request(method, &[("x-inertia", "true")]), session.clone());
+
+    let post = inertia(Method::POST);
+    post.flash("message", "Saved!");
+    post.commit(StatusCode::OK).await;
+
+    // The first flash uses its redirect hop...
+    inertia(Method::GET).commit(StatusCode::FOUND).await;
+
+    // ...and the fresh flash saved on that redirect gets a hop of its own.
+    let post = inertia(Method::POST);
+    post.flash("notice", "Again!");
+    post.commit(StatusCode::FOUND).await;
+    inertia(Method::GET).commit(StatusCode::FOUND).await;
+
+    let page = resolve(inertia(Method::GET).render("Users", ())).await;
+    assert_eq!(page.flash["notice"], "Again!");
+    assert!(page.flash.get("message").is_none());
+}
+
+#[tokio::test]
 async fn a_failed_render_leaves_flash_data_and_errors_for_the_next_one() {
     let session = ArraySession::new();
     let post = Inertia::with_session(config(), request(Method::POST, &[]), session.clone());

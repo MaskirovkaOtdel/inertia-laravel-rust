@@ -206,7 +206,7 @@ impl Inertia {
 
         match self.session() {
             Some(session) => {
-                Handoff::expire(session, protocol::is_redirect(status)).await;
+                Handoff::expire(session, protocol::is_redirect_status(status)).await;
                 handoff.save(session).await;
             }
             None if !handoff.is_empty() => {
