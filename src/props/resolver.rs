@@ -72,7 +72,7 @@ impl<'a> PropsResolver<'a> {
         let mut combined_props = shared;
         combined_props.0.extend(props.0);
 
-        let combined_props = unpack_dot_keys(combined_props).await?;
+        let combined_props = self.unpack_dot_keys(combined_props).await?;
         let resolved = self.resolve_props(combined_props, String::new(), false).await?;
 
         Ok((resolved, self.metadata))
@@ -409,22 +409,50 @@ fn is_within(path: &str, ancestor: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
-/// Unpack top-level dot-notation keys (`"auth.user"`) into nested props.
-async fn unpack_dot_keys(mut props: Props) -> Result<Props, PropError> {
-    let dotted: Vec<String> = props
-        .keys()
-        .filter(|key| key.contains('.'))
-        .map(str::to_owned)
-        .collect();
+impl PropsResolver<'_> {
+    /// Unpack top-level dot-notation keys (`"auth.user"`) into nested props.
+    ///
+    /// A subtree a partial reload leaves out is not unpacked: unpacking
+    /// resolves a plain parent so its value can hold the dotted children,
+    /// which would run a lazy callback whose value the reload then throws
+    /// away. The dotted keys are dropped instead - the reload excludes the
+    /// parent and its children alike, so nothing it would send is lost.
+    async fn unpack_dot_keys(&self, mut props: Props) -> Result<Props, PropError> {
+        let dotted: Vec<String> = props
+            .keys()
+            .filter(|key| key.contains('.'))
+            .map(str::to_owned)
+            .collect();
 
-    for key in dotted {
-        if let Some(prop) = props.remove(&key) {
-            let segments: Vec<&str> = key.split('.').collect();
-            set_nested(&mut props, &segments, prop).await?;
+        for key in dotted {
+            if let Some(prop) = props.remove(&key) {
+                let segments: Vec<&str> = key.split('.').collect();
+
+                if self.is_excluded_dot_subtree(&props, segments[0]) {
+                    continue;
+                }
+
+                set_nested(&mut props, &segments, prop).await?;
+            }
         }
+
+        Ok(props)
     }
 
-    Ok(props)
+    /// Whether a partial reload leaves out the whole subtree under `first`:
+    /// neither the parent there (an `always` parent is sent regardless of
+    /// the reload's filters) nor any path within it is part of the response.
+    fn is_excluded_dot_subtree(&self, props: &Props, first: &str) -> bool {
+        if !self.is_partial {
+            return false;
+        }
+
+        if props.0.get(first).is_some_and(|parent| parent.options.always) {
+            return false;
+        }
+
+        !self.matches_partial_reload(first)
+    }
 }
 
 fn set_nested<'a>(props: &'a mut Props, segments: &'a [&'a str], prop: Prop) -> BoxFuture<'a, Result<(), PropError>> {

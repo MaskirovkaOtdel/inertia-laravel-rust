@@ -128,6 +128,69 @@ async fn partial_reloads_only_include_the_requested_props() {
     );
 }
 
+/// A lazy `settings` parent with a dotted child, counting callback runs.
+fn counted_settings_props(calls: &Arc<std::sync::atomic::AtomicUsize>) -> Props {
+    use std::sync::atomic::Ordering;
+
+    let calls = Arc::clone(calls);
+
+    props! {
+        "users" => ["Taylor"],
+        "settings" => inertia::lazy(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                json!({ "lang": "en" })
+            }
+        }),
+        "settings.theme" => "dark",
+    }
+}
+
+#[tokio::test]
+async fn partial_reloads_do_not_resolve_lazy_parents_of_excluded_dot_key_subtrees() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    // Excluded by an `only` that names neither the parent nor a child...
+    let page =
+        resolve(reload(&[("x-inertia-partial-data", "users")]).render("Users", counted_settings_props(&calls))).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(page.props["users"], json!(["Taylor"]));
+    assert!(page.props.get("settings").is_none());
+
+    // ...and by an `except` naming the parent.
+    let page =
+        resolve(reload(&[("x-inertia-partial-except", "settings")]).render("Users", counted_settings_props(&calls)))
+            .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(page.props["users"], json!(["Taylor"]));
+    assert!(page.props.get("settings").is_none());
+}
+
+#[tokio::test]
+async fn partial_reloads_still_resolve_lazy_parents_of_included_dot_key_subtrees() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    // A requested child needs its parent resolved to hold it...
+    let page = resolve(
+        reload(&[("x-inertia-partial-data", "settings.theme")]).render("Users", counted_settings_props(&calls)),
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(page.props["settings"], json!({ "theme": "dark" }));
+
+    // ...and requesting the parent merges its value with the dotted child.
+    let page =
+        resolve(reload(&[("x-inertia-partial-data", "settings")]).render("Users", counted_settings_props(&calls)))
+            .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(page.props["settings"], json!({ "lang": "en", "theme": "dark" }));
+}
+
 #[tokio::test]
 async fn always_props_keep_their_children_on_partial_reloads() {
     let inertia = reload(&[("x-inertia-partial-data", "users")]);
