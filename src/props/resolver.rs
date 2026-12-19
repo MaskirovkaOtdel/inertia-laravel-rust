@@ -106,7 +106,7 @@ impl<'a> PropsResolver<'a> {
                 }
 
                 // Excluded props announce metadata without running their callbacks...
-                if !self.is_partial && self.is_excluded_from_full_visit(&options, &path) {
+                if self.is_excluded(&options, &path) {
                     plans.push(Plan::Excluded { path, options });
                     continue;
                 }
@@ -254,6 +254,32 @@ impl<'a> PropsResolver<'a> {
         self.request
             .except()
             .is_some_and(|except| except.iter().any(|except| is_within(path, except)))
+    }
+
+    /// Whether an included prop is still left out of the response, announcing
+    /// metadata instead of resolving.
+    fn is_excluded(&self, options: &Options, path: &str) -> bool {
+        if self.is_partial {
+            // A partial reload honours the except-once header for the props
+            // it pulls in without naming them: always props, children of
+            // resolved props, and every prop when the reload has no `only`
+            // list. A prop the reload names is the client's way of asking
+            // for a fresh value, so it resolves as usual, matching the PHP
+            // adapter, which always resolves explicitly requested once props.
+            self.request.is_inertia()
+                && self.was_already_loaded(options, path)
+                && !self.is_named_in_partial_reload(path)
+        } else {
+            self.is_excluded_from_full_visit(options, path)
+        }
+    }
+
+    /// Whether the partial reload's `only` list names this prop or a path
+    /// within it - the same matching the inclusion check uses.
+    fn is_named_in_partial_reload(&self, path: &str) -> bool {
+        self.request
+            .only()
+            .is_some_and(|only| only.iter().any(|only| is_within(path, only) || is_within(only, path)))
     }
 
     fn is_excluded_from_full_visit(&self, options: &Options, path: &str) -> bool {

@@ -1,6 +1,7 @@
 //! The framework-agnostic core, exercised without a web framework.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use http::{HeaderMap, HeaderName, Method, StatusCode};
@@ -377,6 +378,99 @@ async fn once_props_are_skipped_when_the_client_has_them() {
         page.metadata.once_props.contains_key("plans"),
         "the client keeps remembering them"
     );
+}
+
+#[tokio::test]
+async fn once_props_are_skipped_on_partial_reloads_that_do_not_name_them() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let props = |calls: &Arc<AtomicUsize>| {
+        let calls = calls.clone();
+        props! {
+            "plans" => inertia::once(move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    ["basic"]
+                }
+            }),
+            "users" => ["Taylor"],
+        }
+    };
+
+    // A reload that names no props pulls every prop in, but the except-once
+    // header still keeps the remembered prop out...
+    let page = resolve(reload(&[("x-inertia-except-once-props", "plans")]).render("Users", props(&calls))).await;
+    assert!(page.props.get("plans").is_none());
+    assert_eq!(page.props["users"], json!(["Taylor"]));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the callback must not run");
+    assert!(
+        page.metadata.once_props.contains_key("plans"),
+        "the client keeps remembering it"
+    );
+
+    // The same reload without the header resolves and sends the prop...
+    let page = resolve(reload(&[]).render("Users", props(&calls))).await;
+    assert_eq!(page.props["plans"], json!(["basic"]));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn always_once_props_are_skipped_on_partial_reloads_that_do_not_name_them() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let props = props! {
+        "plans" => inertia::once(move || {
+            let calls = counted.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ["basic"]
+            }
+        }).always(),
+        "users" => ["Taylor"],
+    };
+
+    let page = resolve(
+        reload(&[
+            ("x-inertia-partial-data", "users"),
+            ("x-inertia-except-once-props", "plans"),
+        ])
+        .render("Users", props),
+    )
+    .await;
+
+    assert!(page.props.get("plans").is_none());
+    assert_eq!(page.props["users"], json!(["Taylor"]));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the callback must not run");
+}
+
+#[tokio::test]
+async fn once_props_named_in_a_partial_reload_are_resolved() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let props = props! {
+        "plans" => inertia::once(move || {
+            let calls = counted.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ["basic"]
+            }
+        }),
+        "users" => ["Taylor"],
+    };
+
+    // Naming a once prop in the reload is the client's way of refreshing it,
+    // so the except-once header doesn't hold it back...
+    let page = resolve(
+        reload(&[
+            ("x-inertia-partial-data", "plans"),
+            ("x-inertia-except-once-props", "plans"),
+        ])
+        .render("Users", props),
+    )
+    .await;
+
+    assert_eq!(page.props["plans"], json!(["basic"]));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
