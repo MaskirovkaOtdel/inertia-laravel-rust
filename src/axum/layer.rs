@@ -107,6 +107,11 @@ impl InertiaLayer {
         let inertia = Inertia::build(Arc::clone(&self.config), request, (self.session)(&parts));
         parts.extensions.insert(inertia.clone());
 
+        // An error from `next` carries no response, so there is no status to commit the
+        // session against and nothing for `protocol::after` to rewrite: it propagates
+        // as-is, and the session is left untouched, neither expiring what an earlier
+        // request left nor saving what this one queued. Whoever handles the error
+        // owns the response it becomes...
         let response = next(http::Request::from_parts(parts, body)).await?;
         let response = match render(response).await {
             Ok(response) => response,

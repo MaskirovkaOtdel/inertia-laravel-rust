@@ -393,6 +393,46 @@ async fn handle_with_responds_to_a_failing_prop() {
 }
 
 #[tokio::test]
+async fn an_error_from_next_propagates_and_leaves_the_session_untouched() {
+    use inertia::Session;
+    use inertia::session::{ArraySession, key};
+
+    // What an earlier request left for this one...
+    let session = ArraySession::new();
+    session
+        .put(key::FLASH, serde_json::json!({ "message": "From the request before" }))
+        .await;
+
+    let stored = session.clone();
+    let result = InertiaLayer::new(config())
+        .session(move |_| Some(stored.clone()))
+        .handle_with(
+            get_("/"),
+            |request| async move {
+                let inertia = request.extensions().get::<Inertia>().cloned().unwrap();
+                inertia.flash("message", "From this request");
+
+                Err::<Response, _>(std::io::Error::other("The database is down"))
+            },
+            async |_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
+        )
+        .await;
+
+    // The error propagates as-is, since it carries no response to commit against...
+    match result {
+        Ok(_) => panic!("the error from `next` should have propagated"),
+        Err(error) => assert_eq!(error.to_string(), "The database is down"),
+    }
+
+    // ...and the session is left exactly as it was: the earlier handoff is not
+    // expired, and the flash data this request queued is not saved.
+    assert_eq!(
+        session.get(key::FLASH).await,
+        Some(serde_json::json!({ "message": "From the request before" }))
+    );
+}
+
+#[tokio::test]
 async fn pages_reload_the_props_they_ask_for() {
     let app = app(config());
     let page = reloadable(&app, &send(&app, get_("/posts?tab=reviews")).await);
