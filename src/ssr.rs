@@ -153,7 +153,18 @@ impl HttpGateway {
         }
 
         if let Some(hot) = self.hot_file.as_ref().and_then(|path| files::read(path, self.watch)) {
-            return Some(format!("{}/__inertia_ssr", hot.trim().trim_end_matches('/')));
+            // Vite creates or truncates the hot file before writing the dev
+            // server's URL into it, so an empty or partially written file
+            // must be treated as no hot file at all rather than turned into
+            // a bogus endpoint.
+            let hot = hot.trim().trim_end_matches('/');
+
+            let is_dev_server_url = reqwest::Url::parse(hot)
+                .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some());
+
+            if is_dev_server_url {
+                return Some(format!("{hot}/__inertia_ssr"));
+            }
         }
 
         if self
@@ -243,4 +254,67 @@ fn client(timeout: Duration) -> reqwest::Client {
         .timeout(timeout)
         .build()
         .expect("the SSR HTTP client should build")
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use http::{HeaderMap, Method};
+
+    use super::*;
+
+    fn request() -> Request {
+        Request::new(Method::GET, &"/".parse().unwrap(), HeaderMap::new())
+    }
+
+    /// A gateway whose hot file at a path unique per test holds `contents`.
+    fn gateway(name: &str, contents: &str) -> (HttpGateway, PathBuf) {
+        let path = std::env::temp_dir().join(format!("inertia-ssr-{name}-{}", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+
+        (HttpGateway::new().hot_file(path.clone()), path)
+    }
+
+    #[test]
+    fn an_empty_hot_file_falls_through_to_the_production_endpoint() {
+        let (gateway, path) = gateway("empty", "");
+
+        assert_eq!(
+            gateway.endpoint(&request()).as_deref(),
+            Some("http://127.0.0.1:13714/render")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_whitespace_only_hot_file_falls_through_to_the_production_endpoint() {
+        let (gateway, path) = gateway("whitespace", "  \n");
+
+        assert_eq!(
+            gateway.endpoint(&request()).as_deref(),
+            Some("http://127.0.0.1:13714/render")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_non_url_hot_file_falls_through_to_the_production_endpoint() {
+        let (gateway, path) = gateway("garbage", "not a url");
+
+        assert_eq!(
+            gateway.endpoint(&request()).as_deref(),
+            Some("http://127.0.0.1:13714/render")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_hot_file_with_a_dev_server_url_uses_the_vite_endpoint() {
+        let (gateway, path) = gateway("dev-server", "http://localhost:5173");
+
+        assert_eq!(
+            gateway.endpoint(&request()).as_deref(),
+            Some("http://localhost:5173/__inertia_ssr")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 }
