@@ -15,7 +15,10 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
     // A mixed-site name can't capture or shadow a `props` of the caller's...
     let props = Ident::new("props", Span::mixed_site());
-    let mutable = (!entries.is_empty()).then(|| quote!(mut));
+    // Only the entries that can insert a prop need the binding mutable: an
+    // empty conditional inserts nothing, and a `mut` nothing mutates through
+    // would warn as `unused_mut` in the caller's crate...
+    let mutable = entries.iter().any(Entry::inserts).then(|| quote!(mut));
     let inserts = entries.iter().map(|entry| entry.insert(&krate, &props));
 
     Ok(quote! {{
@@ -50,14 +53,15 @@ fn entries(input: ParseStream) -> syn::Result<Vec<Entry>> {
     while !input.is_empty() {
         if input.peek(Token![if]) {
             entries.push(Entry::If(conditional(input)?));
-            input.parse::<Option<Token![,]>>()?;
-            continue;
+        } else {
+            entries.push(entry(input)?);
         }
 
-        entries.push(entry(input)?);
-        if !input.is_empty() {
-            input.parse::<Token![,]>()?;
-        }
+        // The comma between entries is optional after every kind of entry,
+        // as it has always been after an `if` entry: requiring it there
+        // would break the comma-less conditional form, so no entry kind
+        // requires it...
+        input.parse::<Option<Token![,]>>()?;
     }
 
     Ok(entries)
@@ -115,6 +119,15 @@ fn block(input: ParseStream) -> syn::Result<Vec<Entry>> {
 }
 
 impl Entry {
+    /// Whether expanding this entry can insert a prop. An `if` entry whose
+    /// branches hold no inserting entry - an empty conditional - cannot.
+    fn inserts(&self) -> bool {
+        match self {
+            Self::Named(..) | Self::Quoted(..) => true,
+            Self::If(conditional) => conditional.inserts(),
+        }
+    }
+
     fn insert(&self, krate: &TokenStream, props: &Ident) -> TokenStream {
         match self {
             Self::Named(name, value) => {
@@ -134,6 +147,15 @@ impl Entry {
 }
 
 impl If {
+    /// Whether any branch of this conditional holds an inserting entry.
+    fn inserts(&self) -> bool {
+        self.then.iter().any(Entry::inserts)
+            || self.otherwise.as_ref().is_some_and(|otherwise| match otherwise {
+                Else::If(conditional) => conditional.inserts(),
+                Else::Entries(entries) => entries.iter().any(Entry::inserts),
+            })
+    }
+
     fn insert(&self, krate: &TokenStream, props: &Ident) -> TokenStream {
         let condition = &self.condition;
         let then = self.then.iter().map(|entry| entry.insert(krate, props));
@@ -160,6 +182,10 @@ mod tests {
         expand(quote!(::inertia; #input)).unwrap_err().to_string()
     }
 
+    fn expanded(input: TokenStream) -> String {
+        expand(quote!(::inertia; #input)).unwrap().to_string()
+    }
+
     #[test]
     fn colons_suggest_arrows() {
         assert_eq!(error(quote!(user: 1)), "write `user => value`");
@@ -176,5 +202,56 @@ mod tests {
     #[test]
     fn conditions_need_a_block_of_props() {
         assert_eq!(error(quote!(if admin stats)), "expected curly braces");
+    }
+
+    #[test]
+    fn commas_are_optional_after_every_entry() {
+        // The comma after an `if` entry was always optional while the other
+        // entry kinds required one; every kind now accepts both forms...
+        for input in [
+            quote!(if a { x }, y => 1),
+            quote!(if a { x } y => 1),
+            quote!(if a { x } else { y }, z => 1),
+            quote!(x => 1, if a { y },),
+            quote!(x => 1, y => 2),
+            quote!(x => 1 y => 2),
+            quote!("a" => 1, "b" => 2),
+            quote!("a" => 1 "b" => 2),
+        ] {
+            expand(quote!(::inertia; #input)).unwrap();
+        }
+    }
+
+    #[test]
+    fn empty_conditionals_do_not_make_props_mutable() {
+        // An entry that inserts nothing must not generate a `mut` nothing
+        // mutates through: that warned as `unused_mut` in the caller's crate.
+        assert!(!expanded(quote!(if a {})).contains("let mut props"));
+        assert!(
+            !expanded(quote!(if a {
+            } else {
+            }))
+            .contains("let mut props")
+        );
+        assert!(
+            !expanded(quote!(if a {
+                if b {}
+            }))
+            .contains("let mut props")
+        );
+        assert!(
+            expanded(quote!(if a {
+                x
+            }))
+            .contains("let mut props")
+        );
+        assert!(
+            expanded(quote!(if a {
+            } else {
+                x
+            }))
+            .contains("let mut props")
+        );
+        assert!(expanded(quote!(x => 1)).contains("let mut props"));
     }
 }

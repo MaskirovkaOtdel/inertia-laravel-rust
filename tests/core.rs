@@ -851,6 +851,51 @@ async fn conditional_props_are_only_sent_when_their_condition_holds() {
     }
 }
 
+#[tokio::test]
+async fn conditional_entries_take_commas_like_every_other_entry() {
+    let role = "admin";
+
+    // A conditional followed by a comma, as any other entry may be...
+    let page = props! {
+        if role == "admin" { stats => 1 },
+        "auth.role" => role,
+    };
+    let page = resolve(visit(&[]).render("Users", page)).await;
+
+    assert_eq!(page.props["stats"], json!(1));
+    assert_eq!(page.props["auth"]["role"], json!("admin"));
+
+    // ...and a trailing comma after a final conditional.
+    let page = props! {
+        "auth.role" => role,
+        if role == "admin" { stats => 1 },
+    };
+    let page = resolve(visit(&[]).render("Users", page)).await;
+
+    assert_eq!(page.props["stats"], json!(1));
+    assert_eq!(page.props["auth"]["role"], json!("admin"));
+}
+
+#[tokio::test]
+async fn empty_conditionals_insert_nothing() {
+    let show = true;
+
+    // An empty conditional inserts nothing, so the macro generates no
+    // `mut` for it either: before the fix this invocation generated a
+    // `let mut props` nothing mutated through, an `unused_mut` warning in
+    // the caller's crate. Its warning-free compilation here (and under
+    // clippy) is the evidence; the macro's unit tests pin the tokens.
+    let page = props! {
+        if show { }
+    };
+    let page = resolve(visit(&[]).render("Users", page)).await;
+
+    // Only the shared props are on the page (errors, appName, auth)...
+    assert_eq!(page.props.len(), 3);
+    assert_eq!(page.props["appName"], json!("Demo"));
+    assert_eq!(page.props["auth"]["check"], json!(true));
+}
+
 fn order_listeners() -> Vec<LiveListener> {
     vec![LiveListener::new(LiveChannel::private("orders.1"), ["OrderUpdated"])]
 }
