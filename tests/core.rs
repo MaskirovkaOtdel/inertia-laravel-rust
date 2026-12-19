@@ -353,6 +353,58 @@ async fn merge_props_describe_how_to_merge() {
 }
 
 #[tokio::test]
+async fn always_props_keep_their_metadata_on_partial_reloads() {
+    let props = || {
+        props! {
+            "feed" => inertia::merge([1]).always(),
+            "deepFeed" => inertia::deep_merge(json!({ "a": 1 })).always(),
+            "plans" => inertia::once(|| async { ["basic"] }).always(),
+            "other" => 1,
+        }
+    };
+
+    let full = resolve(visit(&[]).render("Users", props())).await.metadata;
+    assert_eq!(full.merge_props, ["feed"]);
+    assert_eq!(full.deep_merge_props, ["deepFeed"]);
+    assert_eq!(full.once_props["plans"].prop, "plans");
+
+    // The reload only asks for `other`, but the always props are sent anyway,
+    // so their merge and once metadata must come with them...
+    let page = resolve(reload(&[("x-inertia-partial-data", "other")]).render("Users", props())).await;
+    assert_eq!(page.props["feed"], json!([1]));
+    assert_eq!(page.props["plans"], json!(["basic"]));
+    assert_eq!(page.metadata.merge_props, full.merge_props);
+    assert_eq!(page.metadata.deep_merge_props, full.deep_merge_props);
+    assert_eq!(page.metadata.once_props, full.once_props);
+
+    // ...and naming an always prop in `except` changes neither its value nor
+    // its metadata, since always props bypass partial filtering.
+    let page = resolve(reload(&[("x-inertia-partial-except", "feed,plans")]).render("Users", props())).await;
+    assert_eq!(page.props["feed"], json!([1]));
+    assert_eq!(page.metadata.merge_props, full.merge_props);
+    assert_eq!(page.metadata.once_props, full.once_props);
+}
+
+#[tokio::test]
+async fn props_under_an_always_parent_keep_their_metadata_on_partial_reloads() {
+    let page = resolve(reload(&[("x-inertia-partial-data", "other")]).render(
+        "Users",
+        props! {
+            "settings" => inertia::always(props! {
+                "feed" => inertia::merge([1]),
+                "plans" => inertia::once(|| async { ["basic"] }),
+            }),
+            "other" => 1,
+        },
+    ))
+    .await;
+
+    assert_eq!(page.props["settings"]["feed"], json!([1]));
+    assert_eq!(page.metadata.merge_props, ["settings.feed"]);
+    assert_eq!(page.metadata.once_props["settings.plans"].prop, "settings.plans");
+}
+
+#[tokio::test]
 async fn once_props_are_skipped_when_the_client_has_them() {
     let props = || {
         props! {
