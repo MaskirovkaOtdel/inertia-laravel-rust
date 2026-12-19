@@ -420,14 +420,19 @@ async fn unpack_dot_keys(mut props: Props) -> Result<Props, PropError> {
     for key in dotted {
         if let Some(prop) = props.remove(&key) {
             let segments: Vec<&str> = key.split('.').collect();
-            set_nested(&mut props, &segments, prop).await?;
+            set_nested(&mut props, &segments, prop, &key).await?;
         }
     }
 
     Ok(props)
 }
 
-fn set_nested<'a>(props: &'a mut Props, segments: &'a [&'a str], prop: Prop) -> BoxFuture<'a, Result<(), PropError>> {
+fn set_nested<'a>(
+    props: &'a mut Props,
+    segments: &'a [&'a str],
+    prop: Prop,
+    path: &'a str,
+) -> BoxFuture<'a, Result<(), PropError>> {
     Box::pin(async move {
         let Some((first, rest)) = segments.split_first() else {
             return Ok(());
@@ -442,16 +447,41 @@ fn set_nested<'a>(props: &'a mut Props, segments: &'a [&'a str], prop: Prop) -> 
             Some(Prop {
                 source: Source::Props(nested),
                 ..
-            }) => return set_nested(nested, rest, prop).await,
+            }) => return set_nested(nested, rest, prop, path).await,
             // Resolve plain values before inserting descendants so existing siblings survive...
             Some(existing) if is_plain(&existing.options) => {
                 let source = std::mem::replace(&mut existing.source, Source::Value(Value::Null));
                 into_props(source).await?.unwrap_or_default()
             }
-            _ => Props::new(),
+            // Resolve props with behavior of their own the same way, then put the
+            // merged object back under the original options so neither the value
+            // nor its metadata is lost...
+            Some(existing) => {
+                let source = std::mem::replace(&mut existing.source, Source::Value(Value::Null));
+                let options = std::mem::take(&mut existing.options);
+
+                let resolved = into_props(source).await.map_err(|error| {
+                    PropError::new(format!("the `{path}` prop can't be nested under `{first}`: {error}"))
+                })?;
+
+                let Some(mut nested) = resolved else {
+                    return Err(PropError::new(format!(
+                        "the `{path}` prop can't be nested under `{first}`, which doesn't resolve to an object"
+                    )));
+                };
+
+                set_nested(&mut nested, rest, prop, path).await?;
+                *existing = Prop {
+                    source: Source::Props(nested),
+                    options,
+                };
+
+                return Ok(());
+            }
+            None => Props::new(),
         };
 
-        set_nested(&mut nested, rest, prop).await?;
+        set_nested(&mut nested, rest, prop, path).await?;
         props.insert(*first, nested);
 
         Ok(())

@@ -147,6 +147,55 @@ async fn always_props_keep_their_children_on_partial_reloads() {
     assert_eq!(page.props["settings"], json!({ "theme": "dark" }));
 }
 
+#[tokio::test]
+async fn deferred_parent_props_keep_their_children_from_dot_keys() {
+    let props = || {
+        props! {
+            "settings" => inertia::defer(|| async { json!({ "locale": "en" }) }),
+            "settings.theme" => "dark",
+        }
+    };
+
+    let page = resolve(visit(&[]).render("Users", props())).await;
+    assert!(page.props.get("settings").is_none());
+    assert_eq!(page.metadata.deferred_props["default"], ["settings"]);
+
+    let page = resolve(reload(&[("x-inertia-partial-data", "settings")]).render("Users", props())).await;
+    assert_eq!(page.props["settings"], json!({ "locale": "en", "theme": "dark" }));
+}
+
+#[tokio::test]
+async fn always_parent_props_keep_their_children_from_dot_keys() {
+    let props = || {
+        props! {
+            "users" => ["Taylor"],
+            "settings" => inertia::always(json!({ "locale": "en" })),
+            "settings.theme" => "dark",
+        }
+    };
+
+    let page = resolve(visit(&[]).render("Users", props())).await;
+    assert_eq!(page.props["settings"], json!({ "locale": "en", "theme": "dark" }));
+
+    let page = resolve(reload(&[("x-inertia-partial-data", "users")]).render("Users", props())).await;
+    assert_eq!(page.props["settings"], json!({ "locale": "en", "theme": "dark" }));
+}
+
+#[tokio::test]
+async fn dot_keys_under_a_scalar_parent_prop_fail() {
+    let response = visit(&[]).render(
+        "Users",
+        props! {
+            "settings" => inertia::defer(|| async { 42 }),
+            "settings.theme" => "dark",
+        },
+    );
+
+    let error = response.into_page().await.unwrap_err();
+    assert!(error.to_string().contains("`settings.theme`"), "{error}");
+    assert!(error.to_string().contains("doesn't resolve to an object"), "{error}");
+}
+
 #[test]
 fn serializing_a_shared_prop_can_share_another_prop() {
     struct User(Inertia);
