@@ -76,15 +76,23 @@ impl ValidationErrors {
     /// The errors as the client expects them: the first message per field,
     /// or every message when `all` is set.
     fn to_value(&self, all: bool) -> Value {
-        let fields = self.0.iter().map(|(field, messages)| {
-            let messages = if all {
-                Value::from(messages.clone())
-            } else {
-                Value::from(messages.first().cloned().unwrap_or_default())
-            };
+        let fields = self
+            .0
+            .iter()
+            // A field with no messages is not an error. The public API
+            // never builds one, but session data decoded from another
+            // writer can carry an empty list, and it must not reach the
+            // client as a blank message...
+            .filter(|(_, messages)| !messages.is_empty())
+            .map(|(field, messages)| {
+                let messages = if all {
+                    Value::from(messages.clone())
+                } else {
+                    Value::from(messages.first().cloned().unwrap_or_default())
+                };
 
-            (field.clone(), messages)
-        });
+                (field.clone(), messages)
+            });
 
         Value::Object(fields.collect())
     }
@@ -248,5 +256,24 @@ mod tests {
         bags.add("login", ValidationErrors::new().with("email", "Invalid."));
 
         assert_eq!(bags.to_prop(None, false), json!({ "login": { "email": "Invalid." } }));
+    }
+
+    #[test]
+    fn fields_with_no_messages_are_not_shared() {
+        // Session data from another writer can carry a field with an empty
+        // message list; it is not an error and must not be shared as one...
+        let bags: ErrorBags =
+            serde_json::from_value(json!({ "default": { "name": [], "email": ["Invalid."] } })).unwrap();
+
+        assert_eq!(bags.to_prop(None, false), json!({ "email": "Invalid." }));
+        assert_eq!(bags.to_prop(None, true), json!({ "email": ["Invalid."] }));
+    }
+
+    #[test]
+    fn a_bag_of_only_empty_message_lists_shares_nothing() {
+        let bags: ErrorBags = serde_json::from_value(json!({ "default": { "name": [] } })).unwrap();
+
+        assert_eq!(bags.to_prop(None, false), json!({}));
+        assert_eq!(bags.to_prop(None, true), json!({}));
     }
 }

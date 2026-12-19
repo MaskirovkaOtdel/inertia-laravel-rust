@@ -71,15 +71,23 @@ impl Response {
 
     /// Add data for the root view only, which the page doesn't receive.
     pub fn with_view_data(mut self, key: impl Into<String>, value: impl Serialize) -> Self {
-        self.view_data
-            .insert(key.into(), serde_json::to_value(value).unwrap_or_default());
+        match serde_json::to_value(value) {
+            Ok(value) => {
+                self.view_data.insert(key.into(), value);
+            }
+            Err(error) => tracing::error!(%error, "failed to serialize Inertia view data"),
+        }
         self
     }
 
     /// Flash data to this page.
     pub fn flash(mut self, key: impl Into<String>, value: impl Serialize) -> Self {
-        self.flash
-            .insert(key.into(), serde_json::to_value(value).unwrap_or_default());
+        match serde_json::to_value(value) {
+            Ok(value) => {
+                self.flash.insert(key.into(), value);
+            }
+            Err(error) => tracing::error!(%error, "failed to serialize Inertia flash data"),
+        }
         self
     }
 

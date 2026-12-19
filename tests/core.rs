@@ -648,6 +648,36 @@ async fn flash_data_reaches_a_render_in_the_same_request() {
     assert!(page.encrypt_history);
 }
 
+/// A value whose `Serialize` impl always fails, as an application type with
+/// a broken serializer would.
+struct Unserializable;
+
+impl Serialize for Unserializable {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("does not serialize"))
+    }
+}
+
+#[tokio::test]
+async fn flash_data_that_fails_to_serialize_is_dropped_by_both_flash_apis() {
+    let inertia = visit(&[]);
+    inertia.flash("dropped", Unserializable).flash("kept", "Hi");
+
+    let page = resolve(
+        inertia
+            .render("Users", ())
+            .flash("also_dropped", Unserializable)
+            .flash("also_kept", 1),
+    )
+    .await;
+
+    // Neither API may surface the failed value, not even as a null entry...
+    assert_eq!(
+        serde_json::to_value(&page.flash).unwrap(),
+        json!({ "kept": "Hi", "also_kept": 1 })
+    );
+}
+
 #[tokio::test]
 async fn flash_data_from_prop_callbacks_reaches_the_current_page() {
     let session = ArraySession::new();
