@@ -364,11 +364,13 @@ impl<'a> PropsResolver<'a> {
             return;
         }
 
-        // Expiry is expressed in milliseconds, but truncated to whole seconds...
+        // Expiry is expressed in milliseconds, with the TTL rounded up to whole
+        // seconds, so a sub-second TTL never lands in the past...
         let expires_at = once.ttl.map(|ttl| {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let ttl_secs = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
 
-            now.as_secs().saturating_add(ttl.as_secs()).saturating_mul(1000)
+            now.as_secs().saturating_add(ttl_secs).saturating_mul(1000)
         });
 
         self.metadata.once_props.insert(
@@ -420,6 +422,13 @@ async fn unpack_dot_keys(mut props: Props) -> Result<Props, PropError> {
     for key in dotted {
         if let Some(prop) = props.remove(&key) {
             let segments: Vec<&str> = key.split('.').collect();
+
+            if segments.iter().any(|segment| segment.is_empty()) {
+                return Err(PropError::new(format!(
+                    "the dot-notation key `{key}` contains an empty segment"
+                )));
+            }
+
             set_nested(&mut props, &segments, prop).await?;
         }
     }

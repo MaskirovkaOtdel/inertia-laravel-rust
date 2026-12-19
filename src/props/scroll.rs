@@ -42,7 +42,7 @@ impl ScrollMetadata {
             page_name: cursor_name.into(),
             previous_page: previous.map(Value::String),
             next_page: next.map(Value::String),
-            current_page: Some(current.map_or(Value::from(1), Value::String)),
+            current_page: current.map(Value::String),
         }
     }
 }

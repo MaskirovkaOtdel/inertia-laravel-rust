@@ -1126,3 +1126,57 @@ async fn once_and_live_props_take_spans() {
     assert!((before + 28 * 86_400..=after + 31 * 86_400).contains(&expires_at("countries")));
     assert_eq!(page.metadata.live_props["metrics"].throttle, Some(5000));
 }
+
+#[tokio::test]
+async fn subsecond_once_ttls_are_rounded_up() {
+    let now_ms = || {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+
+    let before = now_ms();
+    let page = resolve(visit(&[]).render(
+        "Users",
+        props! {
+            half => inertia::once(async || 1).until(Duration::from_millis(500)),
+            one_and_half => inertia::once(async || 2).until(Duration::from_millis(1500)),
+        },
+    ))
+    .await;
+
+    // Rounded up to whole seconds (1s and 2s), the expiries are never already past...
+    assert!(page.metadata.once_props["half"].expires_at.unwrap() > before);
+    assert!(page.metadata.once_props["one_and_half"].expires_at.unwrap() >= before + 1000);
+}
+
+#[tokio::test]
+async fn dot_keys_with_empty_segments_are_an_error() {
+    for key in ["a..b", ".a", "a.", "."] {
+        let mut props = Props::new();
+        props.insert(key, 1);
+
+        let error = visit(&[]).render("Users", props).into_page().await.unwrap_err();
+        assert!(error.to_string().contains(&format!("`{key}`")), "{error}");
+        assert!(error.to_string().contains("empty segment"), "{error}");
+    }
+}
+
+#[test]
+fn cursor_metadata_without_a_current_cursor_has_no_current_page() {
+    let metadata = ScrollMetadata::cursors("cursor", None, Some("next".to_owned()), None);
+    assert_eq!(metadata.previous_page, None);
+    assert_eq!(metadata.next_page, Some(json!("next")));
+    assert_eq!(metadata.current_page, None);
+    assert_eq!(
+        serde_json::to_value(&metadata).unwrap(),
+        json!({ "pageName": "cursor", "previousPage": null, "nextPage": "next", "currentPage": null })
+    );
+
+    let metadata = ScrollMetadata::cursors("cursor", Some("prev".to_owned()), None, Some("cur".to_owned()));
+    assert_eq!(metadata.current_page, Some(json!("cur")));
+}
