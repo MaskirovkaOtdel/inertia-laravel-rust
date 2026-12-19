@@ -327,21 +327,24 @@ impl<'a> PropsResolver<'a> {
         if merge.deep {
             metadata.deep_merge_props.push(path.to_owned());
         } else if merge.appends_at_root() {
-            metadata.merge_props.push(path.to_owned());
+            push_unique(&mut metadata.merge_props, path.to_owned());
         } else if merge.prepends_at_root() {
-            metadata.prepend_props.push(path.to_owned());
+            push_unique(&mut metadata.prepend_props, path.to_owned());
         } else {
-            metadata
-                .merge_props
-                .extend(merge.appends_at.iter().map(|at| format!("{path}.{at}")));
-            metadata
-                .prepend_props
-                .extend(merge.prepends_at.iter().map(|at| format!("{path}.{at}")));
+            // The builders and the scroll wrapper push can name the same
+            // path twice; the metadata lists each path once.
+            for at in &merge.appends_at {
+                push_unique(&mut metadata.merge_props, format!("{path}.{at}"));
+            }
+
+            for at in &merge.prepends_at {
+                push_unique(&mut metadata.prepend_props, format!("{path}.{at}"));
+            }
         }
 
-        metadata
-            .match_props_on
-            .extend(merge.match_on.iter().map(|key| format!("{path}.{key}")));
+        for key in &merge.match_on {
+            push_unique(&mut metadata.match_props_on, format!("{path}.{key}"));
+        }
     }
 
     /// Collect a live prop's listeners. Props sent regardless of the partial
@@ -378,6 +381,14 @@ impl<'a> PropsResolver<'a> {
                 expires_at,
             },
         );
+    }
+}
+
+/// Push a metadata path unless it's already listed, keeping the first
+/// occurrence's position.
+fn push_unique(values: &mut Vec<String>, value: String) {
+    if !values.contains(&value) {
+        values.push(value);
     }
 }
 

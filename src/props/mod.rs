@@ -401,8 +401,8 @@ pub fn live(value: impl IntoProp, listeners: impl IntoIterator<Item = LiveListen
 ///
 /// # Errors
 ///
-/// Fails when the payload isn't a JSON object, or the props don't serialize
-/// to one.
+/// Fails when the payload isn't a JSON object, the props don't serialize
+/// to one, or the payload already carries `__inertia` props.
 pub fn broadcast_props(payload: Value, props: impl Serialize) -> Result<Value, PropError> {
     let Value::Object(mut payload) = payload else {
         return Err(PropError::new(format!(
@@ -416,6 +416,10 @@ pub fn broadcast_props(payload: Value, props: impl Serialize) -> Result<Value, P
         return Err(PropError::new(format!(
             "broadcast props must serialize to a JSON object, not `{props}`"
         )));
+    }
+
+    if payload.contains_key("__inertia") {
+        return Err(PropError::new("a broadcast payload already carries `__inertia` props"));
     }
 
     payload.insert("__inertia".to_owned(), serde_json::json!({ "props": props }));

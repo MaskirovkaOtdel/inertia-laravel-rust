@@ -353,6 +353,34 @@ async fn merge_props_describe_how_to_merge() {
 }
 
 #[tokio::test]
+async fn merge_metadata_deduplicates_repeated_paths() {
+    let page = resolve(visit(&[]).render(
+        "Users",
+        props! {
+            "matched" => inertia::merge(json!([{ "id": 1 }])).match_on("id").match_on("id"),
+            "paths" => inertia::merge(json!({ "data": [] })).append_at("data").append_at("data"),
+        },
+    ))
+    .await;
+
+    assert_eq!(page.metadata.merge_props, ["matched", "paths.data"]);
+    assert_eq!(page.metadata.match_props_on, ["matched.id"]);
+}
+
+#[tokio::test]
+async fn scroll_wrapper_is_listed_once_when_the_prop_also_appends_at_it() {
+    let page = resolve(visit(&[]).render(
+        "Users",
+        props! {
+            "users" => inertia::scroll(Results::page((1..=5).collect(), 1, 1)).append_at("data"),
+        },
+    ))
+    .await;
+
+    assert_eq!(page.metadata.merge_props, ["users.data"]);
+}
+
+#[tokio::test]
 async fn once_props_are_skipped_when_the_client_has_them() {
     let props = || {
         props! {
@@ -1095,6 +1123,20 @@ fn broadcast_props_need_json_objects() {
     let error = inertia::broadcast_props(json!({}), "order").unwrap_err();
     assert!(
         error.to_string().contains("props must serialize to a JSON object"),
+        "{error}"
+    );
+}
+
+#[test]
+fn broadcast_props_reject_a_payload_that_already_carries_inertia_props() {
+    let error = inertia::broadcast_props(
+        json!({ "__inertia": { "props": { "a": 1 } }, "order_id": 1 }),
+        json!({ "order": "shipped" }),
+    )
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains("already carries `__inertia` props"),
         "{error}"
     );
 }
