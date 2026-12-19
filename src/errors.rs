@@ -119,16 +119,32 @@ impl ErrorBags {
         self.0.iter().all(|(_, errors)| errors.is_empty())
     }
 
-    /// The `errors` prop: the default bag on its own (scoped under the error
-    /// bag the client asked for, if any), or every bag by name.
+    /// The `errors` prop: the default bag's fields at the top level, with
+    /// every named bag nested under its name. When the client asks for an
+    /// error bag, the bag stored under that name is shared on its own,
+    /// falling back to the default bag scoped under the requested name...
     pub(crate) fn to_prop(&self, error_bag: Option<&str>, all: bool) -> Value {
-        if let Some(default) = self.0.get("default") {
-            let default = default.to_value(all);
+        if let Some(bag) = error_bag {
+            // A stored bag with the requested name wins over the default bag...
+            if let Some(errors) = self.0.get(bag).or_else(|| self.0.get("default")) {
+                return Value::Object(Map::from_iter([(bag.to_owned(), errors.to_value(all))]));
+            }
+        }
 
-            return match error_bag {
-                Some(bag) => Value::Object(Map::from_iter([(bag.to_owned(), default)])),
-                None => default,
-            };
+        if error_bag.is_none()
+            && let Some(default) = self.0.get("default")
+        {
+            let mut prop = default.to_value(all);
+
+            if let Value::Object(fields) = &mut prop {
+                for (bag, errors) in &self.0 {
+                    if bag != "default" {
+                        fields.insert(bag.clone(), errors.to_value(all));
+                    }
+                }
+            }
+
+            return prop;
         }
 
         Value::Object(
@@ -248,5 +264,61 @@ mod tests {
         bags.add("login", ValidationErrors::new().with("email", "Invalid."));
 
         assert_eq!(bags.to_prop(None, false), json!({ "login": { "email": "Invalid." } }));
+    }
+
+    fn bags_with_named() -> ErrorBags {
+        let mut bags = bags();
+        bags.add("login", ValidationErrors::new().with("email", "Invalid."));
+        bags
+    }
+
+    #[test]
+    fn named_bags_are_shared_alongside_the_default_bag() {
+        assert_eq!(
+            bags_with_named().to_prop(None, false),
+            json!({ "name": "Required.", "login": { "email": "Invalid." } })
+        );
+    }
+
+    #[test]
+    fn a_stored_named_bag_wins_over_the_default_bag() {
+        assert_eq!(
+            bags_with_named().to_prop(Some("login"), false),
+            json!({ "login": { "email": "Invalid." } })
+        );
+    }
+
+    #[test]
+    fn a_named_bag_is_shared_on_its_own_when_requested() {
+        let mut bags = ErrorBags::default();
+        bags.add("login", ValidationErrors::new().with("email", "Invalid."));
+
+        assert_eq!(
+            bags.to_prop(Some("login"), false),
+            json!({ "login": { "email": "Invalid." } })
+        );
+    }
+
+    #[test]
+    fn all_messages_are_shared_for_the_default_and_named_bags() {
+        let mut bags = bags();
+        bags.add(
+            "login",
+            ValidationErrors::new()
+                .with("email", "Invalid.")
+                .with("email", "Already taken."),
+        );
+
+        assert_eq!(
+            bags.to_prop(None, true),
+            json!({
+                "name": ["Required.", "Too short."],
+                "login": { "email": ["Invalid.", "Already taken."] },
+            })
+        );
+        assert_eq!(
+            bags.to_prop(Some("login"), true),
+            json!({ "login": { "email": ["Invalid.", "Already taken."] } })
+        );
     }
 }
