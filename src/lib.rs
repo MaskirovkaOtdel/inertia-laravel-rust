@@ -34,6 +34,20 @@
 //! - `tower-sessions` (default): a [`Session`] for `tower_sessions::Session`.
 //! - `ssr` (default): `ssr::HttpGateway`, for server-side rendering over HTTP.
 //! - `validator`, `garde`: convert their errors into [`ValidationErrors`].
+//!
+//! ## Running the tests
+//!
+//! Most of the suite runs under the default features, but the `validator`
+//! and `garde` conversion tests only compile with their feature enabled,
+//! and there is no CI to run them. Before changing the error conversions,
+//! run the matrix:
+//!
+//! ```text
+//! cargo test
+//! cargo test --features validator
+//! cargo test --features garde
+//! cargo test --all-features
+//! ```
 
 #![warn(missing_docs)]
 

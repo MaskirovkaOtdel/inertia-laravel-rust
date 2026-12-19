@@ -13,6 +13,7 @@ use http::header;
 use http::{HeaderMap, StatusCode};
 use http_body_util::BodyExt;
 use inertia::axum::InertiaLayer;
+use inertia::session::ArraySession;
 use inertia::testing::AssertablePage;
 use inertia::{Config, Inertia, ValidationErrors, props};
 use tower::ServiceExt;
@@ -331,6 +332,53 @@ async fn errors_are_scoped_to_the_requested_error_bag() {
 }
 
 #[tokio::test]
+async fn a_custom_session_store_carries_flash_data_and_errors() {
+    let store = ArraySession::new();
+    let app = Router::new()
+        .route(
+            "/form",
+            get(|inertia: Inertia| async move { inertia.render("Form", ()) }).post(|inertia: Inertia| async move {
+                inertia.flash("message", "Saved!");
+                inertia.back_with_errors(
+                    ValidationErrors::new()
+                        .with("name", "Required.")
+                        .with("name", "Too short."),
+                )
+            }),
+        )
+        .layer(InertiaLayer::new(config()).session({
+            let store = store.clone();
+            move |_| Some(store.clone())
+        }));
+
+    let response = send(
+        &app,
+        visit("POST", "/form")
+            .header("referer", "/form")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::FOUND);
+
+    // The layer wrote the handoff to the store it was given...
+    let flash = <ArraySession as inertia::Session>::get(&store, inertia::session::key::FLASH)
+        .await
+        .expect("flash data in the custom session store");
+    assert_eq!(flash["message"], serde_json::json!("Saved!"));
+
+    let response = send(&app, visit("GET", "/form").body(Body::empty()).unwrap()).await;
+    response
+        .page()
+        .equals("errors", serde_json::json!({ "name": "Required." }))
+        .flash("message", "Saved!");
+
+    let response = send(&app, visit("GET", "/form").body(Body::empty()).unwrap()).await;
+    response.page().equals("errors", serde_json::json!({}));
+    assert!(response.page().page().flash.is_empty());
+}
+
+#[tokio::test]
 async fn the_extractor_requires_the_layer() {
     let app = Router::new().route("/", get(|inertia: Inertia| async move { inertia.render("Home", ()) }));
 
@@ -344,6 +392,29 @@ fn failing_page(inertia: Inertia) -> inertia::Response {
             "stats" => inertia::try_lazy(|| async { Err::<u32, _>(std::io::Error::other("The stats are down")) }),
         },
     )
+}
+
+#[tokio::test]
+async fn the_optional_extractor_yields_a_handle_only_with_the_layer() {
+    async fn handler(inertia: Option<Inertia>) -> &'static str {
+        match inertia {
+            Some(_) => "present",
+            None => "absent",
+        }
+    }
+
+    let app = Router::new()
+        .route("/", get(handler))
+        .layer(InertiaLayer::new(config()));
+    let response = send(&app, get_("/")).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body, "present");
+
+    // Without the layer the optional extractor yields nothing instead of rejecting...
+    let app = Router::new().route("/", get(handler));
+    let response = send(&app, get_("/")).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body, "absent");
 }
 
 #[tokio::test]
