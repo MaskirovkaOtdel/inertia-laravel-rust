@@ -1,9 +1,11 @@
 //! Resolves props and page metadata. Sibling callbacks run concurrently;
 //! metadata keeps prop order for protocol compatibility.
 
+use std::any::Any;
+use std::panic::AssertUnwindSafe;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures_util::future::{BoxFuture, join_all};
+use futures_util::future::{BoxFuture, FutureExt, join_all};
 use serde_json::{Map, Value};
 
 use super::prop::Options;
@@ -124,7 +126,7 @@ impl<'a> PropsResolver<'a> {
                     Source::Props(props) => Ok(Resolved::Nested(props)),
                     Source::Failed(error) => Err(error),
                     Source::Callback(callback) => {
-                        callbacks.push(callback());
+                        callbacks.push(catch_panic(callback()));
                         Ok(Resolved::Pending(callbacks.len() - 1))
                     }
                 };
@@ -467,12 +469,41 @@ fn is_plain(options: &Options) -> bool {
         && options.live.is_none()
 }
 
+/// Run a prop callback, converting a panic into a [`PropError`] so the
+/// existing rescue, logged-500 and handoff-requeue paths handle it exactly
+/// like a callback that returned an error.
+///
+/// `AssertUnwindSafe` is sound here: the callback futures are `'static` and
+/// owned, capture no resolver state (the resolver's metadata lives outside
+/// them), and a caught future is dropped rather than resumed. State owned
+/// by the callback's own captures that survives elsewhere - for example a
+/// cloned `Arc<Mutex<_>>` poisoned by panicking while holding it - stays
+/// poisoned; that is inherent to any `catch_unwind` API and is the
+/// caller's state, not the resolver's.
+async fn catch_panic(future: BoxFuture<'static, Result<Computed, PropError>>) -> Result<Computed, PropError> {
+    match AssertUnwindSafe(future).catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => Err(PropError::new(panic_message(payload))),
+    }
+}
+
+/// The message a panic carried, or a generic one for non-string payloads.
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "prop callback panicked".to_owned()
+    }
+}
+
 /// Resolve a prop into nested props, or `None` when it isn't an object.
 async fn into_props(source: Source) -> Result<Option<Props>, PropError> {
     let value = match source {
         Source::Props(props) => return Ok(Some(props)),
         Source::Value(value) => value,
-        Source::Callback(callback) => callback().await?.value,
+        Source::Callback(callback) => catch_panic(callback()).await?.value,
         Source::Failed(error) => return Err(error),
     };
 

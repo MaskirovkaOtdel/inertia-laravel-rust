@@ -322,6 +322,153 @@ async fn unrescued_failures_fail_the_render() {
 }
 
 #[tokio::test]
+async fn a_rescued_panicking_prop_is_rescued_and_its_siblings_still_run() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let sibling_runs = Arc::clone(&runs);
+    let page = resolve(visit(&[]).render(
+        "Users",
+        props! {
+            "broken" => inertia::lazy(|| async {
+                if true { panic!("boom") } else { "never" }
+            }).rescue(),
+            "sibling" => inertia::lazy(move || {
+                let runs = Arc::clone(&sibling_runs);
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    42
+                }
+            }),
+        },
+    ))
+    .await;
+
+    assert!(page.props.get("broken").is_none());
+    assert_eq!(page.props["sibling"], 42);
+    assert_eq!(page.metadata.rescued_props, ["broken"]);
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the panic must not cancel its siblings");
+}
+
+#[tokio::test]
+async fn an_unrescued_panicking_prop_fails_the_render_and_the_http_response() {
+    let response = visit(&[]).render(
+        "Users",
+        props! {
+            "broken" => inertia::lazy(|| async {
+                if true { panic!("boom") } else { "never" }
+            }),
+        },
+    );
+    assert!(response.into_page().await.unwrap_err().to_string().contains("boom"));
+
+    let response = visit(&[])
+        .render(
+            "Users",
+            props! {
+                "broken" => inertia::lazy(|| async {
+                    if true { panic!("boom") } else { "never" }
+                }),
+            },
+        )
+        .into_http()
+        .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.body(), "Internal Server Error");
+}
+
+#[tokio::test]
+async fn a_panicking_prop_with_a_non_string_payload_is_still_rescued() {
+    let page = resolve(visit(&[]).render(
+        "Users",
+        props! {
+            "broken" => inertia::lazy(|| async {
+                if true { std::panic::panic_any(42) } else { 0_u8 }
+            }).rescue(),
+            "sibling" => "ok",
+        },
+    ))
+    .await;
+
+    assert!(page.props.get("broken").is_none());
+    assert_eq!(page.props["sibling"], "ok");
+    assert_eq!(page.metadata.rescued_props, ["broken"]);
+
+    let error = visit(&[])
+        .render(
+            "Users",
+            props! {
+                "broken" => inertia::lazy(|| async {
+                    if true { std::panic::panic_any(42) } else { 0_u8 }
+                }),
+            },
+        )
+        .into_page()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("prop callback panicked"), "{error}");
+}
+
+#[tokio::test]
+async fn a_panicking_prop_nested_in_a_parent_is_rescued_under_its_dotted_path() {
+    let page = resolve(visit(&[]).render(
+        "Users",
+        props! {
+            "a" => props! {
+                "b" => inertia::lazy(|| async {
+                    if true { panic!("boom") } else { "never" }
+                }).rescue(),
+                "c" => "ok",
+            },
+        },
+    ))
+    .await;
+
+    assert_eq!(page.props["a"], json!({ "c": "ok" }));
+    assert_eq!(page.metadata.rescued_props, ["a.b"]);
+}
+
+#[tokio::test]
+async fn a_rescued_panicking_scroll_prop_announces_no_scroll_metadata() {
+    let page = resolve(visit(&[]).render(
+        "Feed",
+        props! {
+            "posts" => inertia::scroll_with(|| async {
+                if true {
+                    panic!("boom")
+                } else {
+                    Results::page(vec![1], 1, 1)
+                }
+            }).rescue(),
+        },
+    ))
+    .await;
+
+    assert!(page.props.get("posts").is_none());
+    assert_eq!(page.metadata.rescued_props, ["posts"]);
+    assert!(!page.metadata.scroll_props.contains_key("posts"));
+}
+
+#[tokio::test]
+async fn a_panicking_dot_key_parent_fails_as_a_prop_error() {
+    let error = visit(&[])
+        .render(
+            "Users",
+            props! {
+                "settings" => inertia::lazy(|| async {
+                    if true { panic!("boom") } else { json!({ "theme": "dark" }) }
+                }),
+                "settings.theme" => "dark",
+            },
+        )
+        .into_page()
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("boom"), "{error}");
+}
+
+#[tokio::test]
 async fn merge_props_describe_how_to_merge() {
     let props = || {
         props! {
