@@ -209,13 +209,28 @@ impl Gateway for HttpGateway {
 
         if !response.status().is_success() {
             let status = response.status();
-            let error = response.text().await.unwrap_or_default();
+            let error = read_body(response)
+                .await
+                .map(|body| String::from_utf8_lossy(&body).into_owned())
+                .unwrap_or_default();
             tracing::error!(%url, %status, %error, "Inertia SSR failed; rendering on the client");
             return None;
         }
 
+        let body = match read_body(response).await {
+            Ok(body) => body,
+            Err(BodyError::TooLarge) => {
+                tracing::error!(%url, limit = MAX_RESPONSE_SIZE, "Inertia SSR response too large; rendering on the client");
+                return None;
+            }
+            Err(BodyError::Read(error)) => {
+                tracing::error!(%url, %error, "invalid Inertia SSR response; rendering on the client");
+                return None;
+            }
+        };
+
         // The Vite plugin responds with `null` while it warms up...
-        match response.json::<Option<Response>>().await {
+        match serde_json::from_slice::<Option<Response>>(&body) {
             Ok(rendered) => rendered.map(|Response { head, body }| Rendered { head, body }),
             Err(error) => {
                 tracing::error!(%url, %error, "invalid Inertia SSR response; rendering on the client");
@@ -223,6 +238,56 @@ impl Gateway for HttpGateway {
             }
         }
     }
+}
+
+/// The largest SSR response body buffered in memory, in bytes.
+///
+/// A rendered page is a JSON object holding head tags and an HTML body, so
+/// anything larger is a broken or hostile SSR server rather than a page.
+/// Buffering an unbounded body could exhaust the app server's memory, so
+/// dispatch gives up at this size and renders on the client, like it does
+/// for any other SSR failure.
+#[cfg(feature = "ssr")]
+const MAX_RESPONSE_SIZE: usize = 8 * 1024 * 1024;
+
+/// Why reading an SSR response body gave up.
+#[cfg(feature = "ssr")]
+enum BodyError {
+    /// The body grew past [`MAX_RESPONSE_SIZE`] while it was being read.
+    TooLarge,
+    /// Reading the body failed.
+    Read(reqwest::Error),
+}
+
+#[cfg(feature = "ssr")]
+impl From<reqwest::Error> for BodyError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Read(error)
+    }
+}
+
+/// Read an SSR response body into memory, giving up once it grows past
+/// [`MAX_RESPONSE_SIZE`] instead of buffering it whole.
+#[cfg(feature = "ssr")]
+async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, BodyError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RESPONSE_SIZE as u64)
+    {
+        return Err(BodyError::TooLarge);
+    }
+
+    let mut body = Vec::new();
+
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_RESPONSE_SIZE {
+            return Err(BodyError::TooLarge);
+        }
+
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok(body)
 }
 
 #[cfg(feature = "ssr")]
@@ -243,4 +308,147 @@ fn client(timeout: Duration) -> reqwest::Client {
         .timeout(timeout)
         .build()
         .expect("the SSR HTTP client should build")
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::*;
+
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use http::{HeaderMap, Method, Uri};
+
+    fn page() -> Page {
+        Page {
+            component: "Home".to_owned(),
+            url: "/".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn request() -> Request {
+        Request::new(Method::GET, &"/".parse::<Uri>().unwrap(), HeaderMap::new())
+    }
+
+    /// Serve one canned HTTP response on an ephemeral port, and return the
+    /// URL a gateway should point at.
+    fn serve(response: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            stream.write_all(&response).unwrap();
+        });
+
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Read a request's headers and body, so the client has finished
+    /// sending by the time the response goes out.
+    fn read_request(stream: &mut TcpStream) {
+        let mut received = Vec::new();
+        let mut buffer = [0; 4096];
+
+        let header_end = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert!(read > 0, "the client closed the connection mid-request");
+            received.extend_from_slice(&buffer[..read]);
+
+            if let Some(end) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+
+        let headers = String::from_utf8_lossy(&received[..header_end]).into_owned();
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+
+        let mut body = received.len() - header_end;
+
+        while body < length {
+            let read = stream.read(&mut buffer).unwrap();
+
+            if read == 0 {
+                break;
+            }
+
+            body += read;
+        }
+    }
+
+    fn http_response(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// A chunked response holding `body`, so it arrives with no
+    /// content-length for the gateway to check up front.
+    fn chunked_response(body: &[u8]) -> Vec<u8> {
+        let mut response = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".to_vec();
+
+        for chunk in body.chunks(64 * 1024) {
+            response.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            response.extend_from_slice(chunk);
+            response.extend_from_slice(b"\r\n");
+        }
+
+        response.extend_from_slice(b"0\r\n\r\n");
+        response
+    }
+
+    #[tokio::test]
+    async fn dispatch_renders_the_ssr_servers_response() {
+        let url = serve(http_response(
+            "200 OK",
+            r#"{"head":["<title>Home</title>"],"body":"<div id=\"app\">Home</div>"}"#,
+        ));
+        let gateway = HttpGateway::new().url(url);
+
+        let rendered = Gateway::dispatch(&gateway, &page(), &request()).await;
+
+        assert_eq!(
+            rendered,
+            Some(Rendered {
+                head: vec!["<title>Home</title>".to_owned()],
+                body: "<div id=\"app\">Home</div>".to_owned(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_falls_back_when_the_ssr_server_errors() {
+        let url = serve(http_response("500 Internal Server Error", "render blew up"));
+        let gateway = HttpGateway::new().url(url);
+
+        let rendered = Gateway::dispatch(&gateway, &page(), &request()).await;
+
+        assert_eq!(rendered, None);
+    }
+
+    #[tokio::test]
+    async fn dispatch_falls_back_when_the_response_is_too_large() {
+        // A valid page whose body alone passes the cap: without the cap
+        // this renders, with it the gateway falls back to the client.
+        let body = format!("{{\"head\":[],\"body\":\"{}\"}}", "x".repeat(MAX_RESPONSE_SIZE));
+        let url = serve(chunked_response(body.as_bytes()));
+        let gateway = HttpGateway::new().url(url);
+
+        let rendered = Gateway::dispatch(&gateway, &page(), &request()).await;
+
+        assert_eq!(rendered, None);
+    }
 }
