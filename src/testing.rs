@@ -297,15 +297,23 @@ impl AssertablePage {
         self
     }
 
-    /// Assert that the array or object prop has an item equal to the given value.
+    /// Assert that the array or object prop has an item equal to the given
+    /// value, or the string prop contains the given string.
     #[track_caller]
     pub fn contains(&self, path: &str, item: impl Serialize) -> &Self {
         let item = serde_json::to_value(item).expect("the expected value should serialize");
         let found = match self.expect_prop(path) {
             Value::Array(items) => items.contains(&item),
             Value::Object(object) => object.values().any(|value| value == &item),
+            Value::String(haystack) => match &item {
+                Value::String(needle) => haystack.contains(needle.as_str()),
+                _ => panic!(
+                    "expected Inertia prop `{}` to contain a string, but the expected item is {item}",
+                    self.full_path(path)
+                ),
+            },
             other => panic!(
-                "expected Inertia prop `{}` to be an array or object, but it's {other}",
+                "expected Inertia prop `{}` to be an array, object or string, but it's {other}",
                 self.full_path(path)
             ),
         };
@@ -544,7 +552,8 @@ impl AssertablePage {
     /// # Panics
     ///
     /// Panics when no adapter gave the page a way to
-    /// [send reloads](Self::reloads_with). The future panics when the
+    /// [send reloads](Self::reloads_with), or when `props` is empty: a
+    /// partial reload needs at least one prop. The future panics when the
     /// reloaded page differs or lacks one of the props.
     #[track_caller]
     pub fn reload_only(&self, props: &[&str]) -> impl Future<Output = Self> + Send + use<> {
@@ -554,6 +563,9 @@ impl AssertablePage {
     /// Reload every prop except the given ones with a partial reload, then
     /// assert that the reloaded page lacks them and has the same component,
     /// URL, and asset version. Awaiting the future returns the reloaded page.
+    ///
+    /// An empty list is a full reload: excluding nothing reloads every prop,
+    /// so unlike [`reload_only`](Self::reload_only) it does not panic.
     ///
     /// ```no_run
     /// # async fn test(page: inertia::testing::AssertablePage) {
@@ -693,6 +705,14 @@ pub struct ReloadRequest {
 
 impl ReloadRequest {
     fn new(page: &Page, props: &ReloadedProps, location: &'static Location<'static>) -> Self {
+        if let ReloadedProps::Only(props) = props
+            && props.is_empty()
+        {
+            panic!(
+                "a partial reload needs at least one prop, but none were given - for `load_deferred_groups` this usually means the group doesn't exist on the page\n\nat {location}"
+            );
+        }
+
         let mut headers = HeaderMap::new();
         headers.insert(header::INERTIA, HeaderValue::from_static("true"));
         headers.insert(header::VERSION, header_value(&page.version));
@@ -880,6 +900,45 @@ mod tests {
         );
     }
 
+    /// The panic message of constructing a reload.
+    fn reload_construction_failure(page: &AssertablePage, reload: impl FnOnce(&AssertablePage)) -> String {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reload(page)))
+            .expect_err("the reload should fail to be constructed");
+
+        panic.downcast_ref::<String>().cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn empty_only_reloads_panic_and_empty_except_is_a_full_reload() {
+        let (page, sent) = reloading_to(USERS);
+
+        for message in [
+            reload_construction_failure(&page, |page| {
+                drop(page.reload_only(&[]));
+            }),
+            reload_construction_failure(&page, |page| {
+                drop(page.load_deferred_groups(&["nope"]));
+            }),
+            reload_construction_failure(&page, |page| {
+                drop(page.load_deferred_props());
+            }),
+        ] {
+            assert!(
+                message.starts_with(
+                    "a partial reload needs at least one prop, but none were given - for `load_deferred_groups` this usually means the group doesn't exist on the page\n\nat "
+                ),
+                "{message}"
+            );
+            assert!(message.contains(concat!(file!(), ":")), "{message}");
+        }
+
+        page.reload_except(&[]).await;
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(headers(&sent[0]), [("x-inertia", "true"), ("x-inertia-version", "abc")]);
+    }
+
     /// The panic message of a reload, and the line it names.
     async fn reload_failure(reload: impl Future<Output = AssertablePage> + Send + 'static) -> (String, u32) {
         let panic = tokio::spawn(reload)
@@ -1022,6 +1081,33 @@ mod tests {
                 page.has_count("tags", 3);
             }),
             "expected Inertia prop `tags` to have 3 items, but it has 2"
+        );
+    }
+
+    #[test]
+    fn string_props_can_be_checked_with_contains() {
+        AssertablePage::from_body(POSTS)
+            .contains("posts.0.title", "Hell")
+            .contains("posts.0.title", "Hello")
+            .contains("posts.1.title", "orl");
+
+        assert_eq!(
+            posts_failure(|page| {
+                page.contains("posts.0.title", "Goodbye");
+            }),
+            "expected Inertia prop `posts.0.title` to contain \"Goodbye\"\n\n\"Hello\""
+        );
+        assert_eq!(
+            posts_failure(|page| {
+                page.contains("posts.0.title", 42);
+            }),
+            "expected Inertia prop `posts.0.title` to contain a string, but the expected item is 42"
+        );
+        assert_eq!(
+            posts_failure(|page| {
+                page.contains("total", 2);
+            }),
+            "expected Inertia prop `total` to be an array, object or string, but it's 2"
         );
     }
 
