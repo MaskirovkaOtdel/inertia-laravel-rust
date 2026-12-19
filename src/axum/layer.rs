@@ -6,6 +6,7 @@ use std::task::{Context, Poll};
 use ::axum::body::Body;
 use ::axum::extract::OriginalUri;
 use ::axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use http::StatusCode;
 use http::request::Parts;
@@ -119,13 +120,58 @@ impl InertiaLayer {
         inertia.commit(response.status()).await;
 
         let (mut parts, body) = response.into_parts();
-        let is_empty = body.size_hint().exact() == Some(0);
+        let (body, is_empty) = check_empty(body).await;
 
         Ok(match protocol::after(inertia.request(), &mut parts, is_empty) {
             Some(replacement) => replacement.map(Body::from),
             None => Response::from_parts(parts, body),
         })
     }
+}
+
+/// Settle whether a response body is empty, which [`protocol::after`] needs to
+/// turn an empty `200` into a redirect back.
+///
+/// A body that reports its exact size settles the question untouched. A streamed
+/// body reports none, so its frames are peeked at rather than buffering it, and
+/// the first chunk found is replayed ahead of the frames that remain...
+async fn check_empty(mut body: Body) -> (Body, bool) {
+    match body.size_hint().exact() {
+        Some(0) => return (body, true),
+        Some(_) => return (body, false),
+        None => {}
+    }
+
+    // Peek until a frame settles it, skipping the frames that carry no data...
+    let first = loop {
+        match next_frame(&mut body).await {
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(data) if !data.is_empty() => break Ok(data),
+                // An empty chunk settles nothing, and a trailers frame cannot precede data, so dropping either is safe...
+                Ok(_) | Err(_) => {}
+            },
+            // A body that fails while peeking is not empty, and the failure is replayed with it, so it still reaches the client...
+            Some(Err(error)) => break Err(error),
+            None => return (Body::empty(), true),
+        }
+    };
+
+    let replay = futures_util::stream::once(async move { first });
+    let rest = futures_util::stream::unfold(body, |mut body| async move {
+        match next_frame(&mut body).await {
+            Some(Ok(frame)) => frame.into_data().ok().map(|data| (Ok(data), body)),
+            Some(Err(error)) => Some((Err(error), body)),
+            None => None,
+        }
+    });
+
+    (Body::from_stream(replay.chain(rest)), false)
+}
+
+/// The next frame of a body, polled directly, since the `frame` helper lives in
+/// `http-body-util`, which is only a dev-dependency...
+async fn next_frame(body: &mut Body) -> Option<Result<http_body::Frame<::axum::body::Bytes>, ::axum::Error>> {
+    futures_util::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)).await
 }
 
 fn server_error() -> Response {

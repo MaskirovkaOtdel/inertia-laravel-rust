@@ -2,7 +2,7 @@
 
 #![cfg(feature = "axum")]
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -59,6 +59,19 @@ fn app(config: Config) -> Router {
         .route("/update", put(|| async { inertia::redirect("/") }))
         .route("/fragment", post(|| async { inertia::redirect("/page#section") }))
         .route("/empty", put(|| async { StatusCode::OK }))
+        .route(
+            "/empty-stream",
+            put(|| async { Body::from_stream(futures_util::stream::empty::<Result<Bytes, axum::Error>>()) }),
+        )
+        .route(
+            "/stream",
+            put(|| async {
+                Body::from_stream(futures_util::stream::iter([
+                    Ok::<_, axum::Error>(Bytes::from_static(b"Hello, ")),
+                    Ok(Bytes::from_static(b"stream")),
+                ]))
+            }),
+        )
         .route(
             "/away",
             get(|inertia: Inertia| async move { inertia.location("https://inertiajs.com") }),
@@ -253,6 +266,33 @@ async fn redirects_follow_the_protocol() {
     let response = send(&app, visit("GET", "/away").body(Body::empty()).unwrap()).await;
     assert_eq!(response.status, StatusCode::CONFLICT);
     assert_eq!(response.header("x-inertia-location"), Some("https://inertiajs.com"));
+}
+
+#[tokio::test]
+async fn streamed_bodies_follow_the_empty_response_rule() {
+    let app = app(config());
+
+    let response = send(
+        &app,
+        visit("PUT", "/empty-stream")
+            .header("referer", "/form")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER);
+    assert_eq!(response.header("location"), Some("/form"));
+
+    let response = send(
+        &app,
+        visit("PUT", "/stream")
+            .header("referer", "/form")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body, "Hello, stream");
 }
 
 #[tokio::test]
