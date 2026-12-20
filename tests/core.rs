@@ -322,6 +322,32 @@ async fn unrescued_failures_fail_the_render() {
 }
 
 #[tokio::test]
+async fn prop_errors_can_be_inspected_without_being_consumed() {
+    let error = visit(&[])
+        .render(
+            "Users",
+            props! { "broken" => inertia::try_lazy(async || Err::<u8, _>(std::io::Error::other("disk"))) },
+        )
+        .into_page()
+        .await
+        .unwrap_err();
+
+    // The wrapped error can be borrowed and downcast while the wrapper
+    // itself is still usable.
+    assert_eq!(
+        error.get_ref().downcast_ref::<std::io::Error>().unwrap().to_string(),
+        "disk"
+    );
+    assert_eq!(error.to_string(), "disk");
+
+    // The wrapper is transparent: it does not also report the wrapped
+    // error as its source, which would print the message twice in a chain.
+    assert!(std::error::Error::source(&error).is_none());
+
+    assert!(error.into_inner().is::<std::io::Error>());
+}
+
+#[tokio::test]
 async fn merge_props_describe_how_to_merge() {
     let props = || {
         props! {

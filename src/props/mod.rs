@@ -45,6 +45,13 @@ impl PropError {
         self.type_name
     }
 
+    /// The error the prop failed with, without consuming the wrapper, so
+    /// it can be downcast or logged while the render failure is handled
+    /// some other way.
+    pub fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        &*self.error
+    }
+
     /// The error the prop failed with.
     pub fn into_inner(self) -> BoxError {
         self.error
@@ -59,7 +66,11 @@ impl fmt::Display for PropError {
 
 impl std::error::Error for PropError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.error)
+        // Deliberately `None`: `Display` already forwards to the wrapped
+        // error, so reporting it as the source as well prints its message
+        // twice in an error chain. The wrapper is transparent; the error
+        // itself stays reachable through `get_ref` and `into_inner`.
+        None
     }
 }
 
